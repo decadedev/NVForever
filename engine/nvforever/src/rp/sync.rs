@@ -73,6 +73,11 @@ impl Plugin for RpSyncPlugin {
 }
 
 /// The player's own inventory, by form, sorted: only what a player owns (counts above 0).
+/// The player's inventory as (form, count) stacks (the RP windows' carried tabs too).
+pub(crate) fn player_stacks(sim: &mut SimState) -> Option<Stacks> {
+    native(sim)
+}
+
 fn native(sim: &mut SimState) -> Option<Stacks> {
     let inv = sim.world.inventory_mut(FormId::PLAYER_REF).ok()?;
     let mut m: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();

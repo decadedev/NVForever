@@ -7,6 +7,12 @@
 //! While the line is open the keyboard is the box's (`nvf_play::bindings::TextFieldOpen`):
 //! no key moves, fires or opens anything, and the world goes on (other players keep moving,
 //! the mouse still looks round).
+//!
+//! The box is drawn in the game's own faces and the interface colour, as the RP windows are
+//! (BACKLOG A6; `super::ui::chatbox`, `super::ui::draw`). While an RP window waits for the
+//! server's answer to its command, the lines the server sends this player only (tells and
+//! notices) are the window's: kept here, not shown (`super::ui::RpUi::take_line`). The action
+//! wheel's Chat opens the line too.
 
 use crate::coop::Coop;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -19,9 +25,8 @@ use std::time::{Duration, Instant};
 
 /// How long a line stays on screen with the box closed.
 const SHOWN: Duration = Duration::from_secs(18);
-/// The lines kept, and the lines drawn.
+/// The lines kept.
 const KEPT: usize = 60;
-const DRAWN: usize = 9;
 /// The longest line a player may type (the server cuts longer ones too).
 const MAX_INPUT: usize = 240;
 
@@ -42,28 +47,45 @@ impl RpChat {
     }
 
     fn push(&mut self, line: String) {
+        self.push_at(line, Instant::now());
+    }
+
+    /// Kept, not shown with the box closed (a window's answer).
+    fn push_quiet(&mut self, line: String) {
+        let at = Instant::now().checked_sub(SHOWN).unwrap_or_else(Instant::now);
+        self.push_at(line, at);
+    }
+
+    fn push_at(&mut self, line: String, at: Instant) {
         if self.lines.len() >= KEPT {
             self.lines.pop_front();
         }
-        self.lines.push_back((line, Instant::now()));
+        self.lines.push_back((line, at));
+    }
+
+    /// The lines on screen now, oldest first: all kept with the box open, else the recent.
+    pub fn recent(&self) -> Vec<&str> {
+        self.lines.iter().filter(|(_, at)| self.open || at.elapsed() < SHOWN).map(|(l, _)| l.as_str()).collect()
+    }
+
+    /// The line being typed, with the box open.
+    pub fn typed(&self) -> Option<&str> {
+        self.open.then_some(self.input.as_str())
     }
 }
-
-#[derive(Component)]
-struct ChatPanel;
-#[derive(Component)]
-struct ChatLines;
-#[derive(Component)]
-struct ChatInput;
-
-type InputText<'w, 's> = Query<'w, 's, (&'static mut Text, &'static mut Visibility), (With<ChatInput>, Without<ChatLines>, Without<ChatPanel>)>;
 
 pub struct RpChatPlugin;
 
 impl Plugin for RpChatPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<RpChat>().init_resource::<nvf_play::bindings::TextFieldOpen>().add_systems(Update, (take, keys, draw).chain().in_set(nvf_play::PlaySet::Ui));
+        app.init_resource::<RpChat>().init_resource::<nvf_play::bindings::TextFieldOpen>().add_systems(Update, (take, keys).chain().in_set(super::ui::RpUiSet::Chat));
     }
+}
+
+/// Whether a line the server sent is to this player only (a notice, or a line with no
+/// speaker: a command's answer), so an RP window waiting for an answer may take it.
+fn to_me(k: u8, text: &str) -> bool {
+    k == kind::NOTICE || serde_json::from_str::<Value>(text).is_ok_and(|v| v.get("from").is_none())
 }
 
 /// A line the server sent, as shown.
@@ -81,10 +103,15 @@ fn shown(k: u8, text: &str) -> String {
     }
 }
 
-fn take(mut chat: ResMut<RpChat>) {
+fn take(mut chat: ResMut<RpChat>, mut ui: ResMut<super::ui::RpUi>) {
     for item in std::mem::take(&mut chat.inbox) {
         if let Some((k, text)) = rp::decode_text(&item) {
             let line = shown(k, &text);
+            if to_me(k, &text) && ui.take_line(&line) {
+                info!("rp: chat: (to the window) {line}");
+                chat.push_quiet(line);
+                continue;
+            }
             info!("rp: chat: {line}");
             chat.push(line);
         }
@@ -108,21 +135,24 @@ fn keys(
     active: Option<Res<nvf_play::menu::ActiveMenu>>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     coop: Option<Res<Coop>>,
+    mut ui: ResMut<super::ui::RpUi>,
 ) {
     let typed: Vec<KeyboardInput> = typed.read().filter(|k| k.state.is_pressed()).cloned().collect();
     if !chat.open {
+        let wanted = ui.take_chat();
         let free = *state.get() == PlayState::Playing
+            && !ui.busy()
             && console.as_deref().is_none_or(|c| !c.open)
             && active.as_deref().is_none_or(|a| a.0.is_none())
             && loading.as_deref().is_none_or(|l| !l.active());
         if !free || coop.as_deref().is_none_or(|c| c.rp_view().id.is_none()) {
             return;
         }
-        let opener = typed.iter().find(|k| matches!(k.key_code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Slash));
+        let opener = typed.iter().find(|k| matches!(k.key_code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Slash)).map(|k| k.key_code).or(wanted.then_some(KeyCode::Enter));
         if let Some(k) = opener {
             chat.open = true;
             chat.recall = None;
-            chat.input = if k.key_code == KeyCode::Slash { "/".into() } else { String::new() };
+            chat.input = if k == KeyCode::Slash { "/".into() } else { String::new() };
             field.0 = true;
             info!("rp: chat open");
         }
@@ -183,68 +213,6 @@ fn keys(
     }
 }
 
-fn draw(
-    mut commands: Commands,
-    chat: Res<RpChat>,
-    time: Res<Time<Real>>,
-    mut panel: Query<&mut Visibility, With<ChatPanel>>,
-    mut lines: Query<&mut Text, (With<ChatLines>, Without<ChatInput>)>,
-    mut input: InputText,
-    mut spawned: Local<bool>,
-) {
-    if !*spawned {
-        *spawned = true;
-        let amber = Color::srgb(1.0, 0.76, 0.28);
-        let shadow = TextShadow { offset: Vec2::splat(1.5), color: Color::srgba(0.0, 0.0, 0.0, 0.85) };
-        commands
-            .spawn((
-                ChatPanel,
-                Node { position_type: PositionType::Absolute, left: Val::Percent(1.5), bottom: Val::Percent(20.0), width: Val::Percent(42.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), padding: UiRect::all(Val::Px(6.0)), ..default() },
-                Visibility::Hidden,
-            ))
-            .with_children(|p| {
-                p.spawn((ChatLines, Text::new(""), TextFont { font_size: FontSize::Px(17.0), ..default() }, TextColor(amber), shadow));
-                p.spawn((
-                    ChatInput,
-                    Text::new(""),
-                    TextFont { font_size: FontSize::Px(17.0), ..default() },
-                    TextColor(Color::srgb(1.0, 0.9, 0.6)),
-                    shadow,
-                    BackgroundColor(Color::srgba(0.05, 0.04, 0.0, 0.72)),
-                    Node { padding: UiRect::axes(Val::Px(6.0), Val::Px(3.0)), ..default() },
-                    Visibility::Hidden,
-                ));
-            });
-        return;
-    }
-    let recent: Vec<&str> = chat.lines.iter().filter(|(_, at)| chat.open || at.elapsed() < SHOWN).map(|(l, _)| l.as_str()).collect();
-    let from = recent.len().saturating_sub(DRAWN);
-    let text = recent[from..].join("\n");
-    let visible = chat.open || !recent.is_empty();
-    for mut v in &mut panel {
-        let want = if visible { Visibility::Inherited } else { Visibility::Hidden };
-        if *v != want {
-            *v = want;
-        }
-    }
-    for mut t in &mut lines {
-        if t.0 != text {
-            t.0.clone_from(&text);
-        }
-    }
-    let caret = if time.elapsed_secs().fract() < 0.5 { "_" } else { " " };
-    for (mut t, mut v) in &mut input {
-        let want = if chat.open { Visibility::Inherited } else { Visibility::Hidden };
-        if *v != want {
-            *v = want;
-        }
-        let s = format!("Say: {}{caret}", chat.input);
-        if chat.open && t.0 != s {
-            t.0 = s;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +223,13 @@ mod tests {
         assert_eq!(shown(kind::CHAT, r#"{"from":"Ada","line":"* Ada waves","ch":"me"}"#), "* Ada waves");
         assert_eq!(shown(kind::CHAT, r#"{"from":"Ada","line":"brb","ch":"ooc"}"#), "[OOC] Ada: brb");
         assert_eq!(shown(kind::NOTICE, "Restart in 5"), "[Server] Restart in 5");
+    }
+
+    #[test]
+    fn answers_and_notices_are_to_me() {
+        assert!(to_me(kind::CHAT, r#"{"line":"You carry no tools.","ch":"me"}"#));
+        assert!(to_me(kind::NOTICE, "Restart in 5"));
+        assert!(!to_me(kind::CHAT, r#"{"from":"Ada","line":"hello","ch":"say"}"#));
+        assert!(!to_me(kind::CHAT, r#"{"from":"Ada","line":"* Ada waves","ch":"me"}"#));
     }
 }

@@ -664,11 +664,13 @@ fn grab_cursor(
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     pad_pointer: Option<Res<crate::pad::pointer::PadPointer>>,
     glance: Option<Res<crate::pipboy::glance::Glance>>,
+    overlay: Option<Res<crate::bindings::OverlayPointer>>,
 ) {
     let Ok((window, mut cursor)) = windows.single_mut() else { return };
     // The Pip-Boy glance has the pointer free while it is up (its screen is picked with it);
-    // the view does not turn with the mouse then, the walk goes on.
-    let glanced = glance.is_some_and(|g| g.open());
+    // the view does not turn with the mouse then, the walk goes on. So does a game mode's
+    // own window or wheel (`crate::bindings::OverlayPointer`).
+    let glanced = glance.is_some_and(|g| g.open()) || overlay.is_some_and(|o| o.0);
     // A script's HUD cursor (ToggleHUDCursor, `crate::script_switches`): the pointer shows
     // over the world, free.
     let hud_cursor = switches.is_some_and(|s| s.hud_cursor) && *state.get() == PlayState::Playing;
