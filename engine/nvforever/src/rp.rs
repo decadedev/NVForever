@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod devctl;
+pub mod release;
 pub mod sync;
 pub mod world;
 
