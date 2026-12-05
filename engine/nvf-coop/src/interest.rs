@@ -71,6 +71,15 @@ impl Interest {
         near.iter().take(usize::from(self.crowd)).fold(Players::NONE, |set, (_, id)| set.with(*id))
     }
 
+    /// How `viewer` hears a member of its party: [`Tier::Near`] in the same interior or the
+    /// same worldspace at any distance, else [`Tier::Out`] (its game cannot show it there).
+    pub fn mate_tier(&self, viewer: Option<&PlayerState>, subject: &PlayerState) -> Tier {
+        match (viewer.map(|v| v.place), subject.place) {
+            (Some(Place::Interior(a)), Place::Interior(b)) | (Some(Place::Exterior(a)), Place::Exterior(b)) if a == b => Tier::Near,
+            _ => Tier::Out,
+        }
+    }
+
     /// How `viewer` hears `subject` ([`Tier`]); `held`: the viewer has it in view now.
     pub fn tier(&self, viewer: Option<&PlayerState>, subject: &PlayerState, held: bool) -> Tier {
         let Some(viewer) = viewer else { return Tier::Out };

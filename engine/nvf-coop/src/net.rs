@@ -869,11 +869,14 @@ struct Peer {
     close: Players,
     /// The host's: when it last welcomed this guest.
     welcomed: Option<Instant>,
+    /// The host's: the players this guest always hears at the full rate wherever they are
+    /// in its worldspace or interior, crowd or not ([`Session::set_party`]; its party).
+    party: Players,
 }
 
 impl Peer {
     fn new(id: PlayerId, now: Instant) -> Self {
-        Self { id, addr: None, token: 0, last_heard: now, spoke: false, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: Players::NONE, close: crate::interest::ALL, welcomed: None }
+        Self { id, addr: None, token: 0, last_heard: now, spoke: false, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: Players::NONE, close: crate::interest::ALL, welcomed: None, party: Players::NONE }
     }
 
     /// Keep `look`; whether it is new.
@@ -1074,6 +1077,16 @@ impl Session {
             p.sees = Players::NONE;
         }
         self.last_names = None;
+    }
+
+    /// Guest `viewer`'s party (host only, with interest): it hears each of `mates` at the
+    /// full rate whenever they share a worldspace or an interior, past the near cells and
+    /// outside any crowd limit. Replaces its last party. A reconnect keeps the slot and the
+    /// party; a player that leaves is taken out of every party. False for no such guest.
+    pub fn set_party(&mut self, viewer: PlayerId, mates: &[PlayerId]) -> bool {
+        let Some(p) = self.peers.iter_mut().find(|p| p.id == viewer) else { return false };
+        p.party = mates.iter().filter(|m| **m != viewer).fold(Players::NONE, |set, m| set.with(*m));
+        true
     }
 
     /// A guest's host is now at `to` (the host's game came back on another port): Hello
@@ -1584,7 +1597,11 @@ impl Session {
         for o in self.peers.iter_mut().filter(|o| o.id != id) {
             let Some(addr) = o.addr else { continue };
             let held = o.sees.has(id);
-            match rule.tier(o.last_state.as_ref(), &state, held) {
+            // A party member is always in view in the same space, at the full rate
+            // (research pick 11: owned entities bypass the range budget).
+            let mate = o.party.has(id);
+            let tier = if mate { rule.mate_tier(o.last_state.as_ref(), &state) } else { rule.tier(o.last_state.as_ref(), &state, held) };
+            match tier {
                 Tier::Out if held => {
                     o.sees.remove(id);
                     lost.push(addr);
@@ -1595,7 +1612,7 @@ impl Session {
                     gained.push(addr);
                 }
                 // In a crowd, a near player not among the nearest comes as a far one.
-                Tier::Near if !o.close.has(id) => {
+                Tier::Near if !mate && !o.close.has(id) => {
                     if rule.sends(Tier::Far, seq) {
                         keep.push(addr);
                     }
@@ -1633,7 +1650,8 @@ impl Session {
         let spots: Vec<(PlayerId, PlayerState)> = self.state.map(|s| (0, s)).into_iter().chain(self.peers.iter().filter_map(|p| p.last_state.map(|s| (p.id, s)))).collect();
         for p in &mut self.peers {
             p.close = match p.last_state {
-                Some(me) => rule.close(&me, spots.iter().filter(|(id, _)| *id != p.id).map(|(id, s)| (*id, s))),
+                // The crowd's nearest are strangers: the party comes on top of them.
+                Some(me) => rule.close(&me, spots.iter().filter(|(id, _)| *id != p.id && !p.party.has(*id)).map(|(id, s)| (*id, s))),
                 None => crate::interest::ALL,
             };
         }
@@ -2082,6 +2100,8 @@ impl Session {
         self.peers.retain(|p| p.id != id);
         for p in &mut self.peers {
             p.sees.remove(id);
+            // Its slot may go to someone else next: not in anyone's party.
+            p.party.remove(id);
         }
         self.guard.drop_guest(id);
         self.relay_bye(id);
@@ -2623,6 +2643,11 @@ impl Link {
     /// [`Session::send_actors`].
     pub fn send_actors(&self, to: PlayerId, poses: &[ActorPose]) {
         self.with(|s| s.send_actors(to, poses));
+    }
+
+    /// See [`Session::set_party`].
+    pub fn set_party(&self, viewer: PlayerId, mates: &[PlayerId]) -> bool {
+        self.with(|s| s.set_party(viewer, mates))
     }
 
     /// See [`Session::send_actors_up`].
@@ -3537,6 +3562,25 @@ mod tests {
         (hub, host, a, clock)
     }
 
+    /// A reconnect supersedes the old connection (research pick 6, "session control"): the
+    /// same token from a new address takes the same slot, and a state still coming from the
+    /// old address is never read, however new its number.
+    #[test]
+    fn a_reconnect_supersedes_the_old_connection() {
+        let (hub, mut host, _a, mut clock) = host_with_raw_guest();
+        let mut b = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        b.set_state(state(5.0));
+        run(&mut [&mut host, &mut b], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]) && seen[0].iter().any(|e| matches!(e, Event::State { id: 1, state: s } if *s == state(5.0))));
+        assert_eq!(b.id(), Some(1));
+        assert_eq!(host.peers.len(), 1);
+        host.take_events();
+        let old = hub.endpoint(addr(2));
+        old.send_to(&encode(&Msg::State { id: 1, seq: u32::MAX / 2, state: state(99.0) }), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::State { state: s, .. } if *s == state(99.0))), "a state from the superseded address was read");
+    }
+
     /// The world's messages only the host sends are dropped from a guest, and counted
     /// against it.
     #[test]
@@ -4180,6 +4224,34 @@ mod tests {
         assert!(seen[1].contains(&Event::Away(ids[1])), "A is told B is away: {:?}", seen[1]);
         assert!(states_from(&seen[4]).contains(&ids[1]), "D hears B inside");
         assert!(!seen.iter().flatten().any(|e| matches!(e, Event::Lost(_) | Event::Left(_))));
+    }
+
+    /// A party member is heard at any distance in the same worldspace (research pick 11),
+    /// at the full rate; a stranger as far away is not; nobody in another space is.
+    #[test]
+    fn a_party_is_always_in_view_in_the_same_space() {
+        use crate::interest::CELL;
+        let world = Place::Exterior(0xDA726);
+        let a = PlayerState::at(world, [100.0, 100.0, 0.0], 0.0);
+        let mate = PlayerState::at(world, [CELL * 20.0, 100.0, 0.0], 0.0);
+        let stranger = PlayerState::at(world, [CELL * 20.0, 300.0, 0.0], 0.0);
+        let inside = PlayerState::at(Place::Interior(0xA002), [100.0, 100.0, 0.0], 0.0);
+        let (mut host, mut guests, mut clock) = spread(&[a, mate, stranger, inside]);
+        let ids: Vec<PlayerId> = guests.iter().map(|g| g.id().unwrap()).collect();
+        assert!(host.set_party(ids[0], &[ids[1], ids[3], ids[0]]));
+        assert!(!host.set_party(999, &[ids[0]]));
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        let mut rounds = 0;
+        let seen = run(&mut all, &mut clock, Duration::from_millis(20), |_| {
+            rounds += 1;
+            rounds > 40
+        });
+        assert_eq!(states_from(&seen[1]), [ids[1]].into(), "A hears its mate only");
+        let from_mate = seen[1].iter().filter(|e| matches!(e, Event::State { id, .. } if *id == ids[1])).count();
+        let from_a = seen[2].iter().filter(|e| matches!(e, Event::State { id, .. } if *id == ids[0])).count();
+        assert!(from_mate >= 10, "the full rate, not a far one: {from_mate}");
+        assert_eq!(from_a, 0, "a party is one way: the mate did not choose A");
+        assert!(seen[1].iter().any(|e| matches!(e, Event::Named { id, .. } if *id == ids[1])));
     }
 
     #[test]
