@@ -29,6 +29,9 @@ use nvf_play::script_events::Note;
 use nvf_play::sim::SimState;
 use std::time::{Duration, Instant};
 
+/// An inventory by form: (FormID, count), forms in order.
+type Stacks = Vec<(u32, i32)>;
+
 const REPORT_EVERY: Duration = Duration::from_secs(2);
 /// How long after a run's first inventory the start-up's own changes are undone.
 const STARTUP_PIN: Duration = Duration::from_secs(30);
@@ -37,10 +40,10 @@ const STARTUP_PIN: Duration = Duration::from_secs(30);
 pub struct RpSync {
     assembler: Assembler,
     /// The server's inventory waiting to be applied (serial, stacks).
-    want: Option<(u32, Vec<(u32, i32)>)>,
+    want: Option<(u32, Stacks)>,
     /// The serial last applied, and the lines still running for it.
     applied: Option<u32>,
-    reported: Option<Vec<(u32, i32)>>,
+    reported: Option<Stacks>,
     report_serial: u32,
     last_report: Option<Instant>,
     /// Frames to wait after applying before reporting (the lines run on the next frames).
@@ -49,7 +52,7 @@ pub struct RpSync {
     spot: Option<Travel>,
     /// Until when, and to what, the start-up's changes are undone (`None` for a new
     /// character: nothing to keep, only reports held).
-    pin: Option<(Instant, Option<Vec<(u32, i32)>>)>,
+    pin: Option<(Instant, Option<Stacks>)>,
     /// The run's first inventory has come (the pin is only for the start-up).
     started: bool,
 }
@@ -69,7 +72,7 @@ impl Plugin for RpSyncPlugin {
 }
 
 /// The player's own inventory, by form, sorted: only what a player owns (counts above 0).
-fn native(sim: &mut SimState) -> Option<Vec<(u32, i32)>> {
+fn native(sim: &mut SimState) -> Option<Stacks> {
     let inv = sim.world.inventory_mut(FormId::PLAYER_REF).ok()?;
     let mut m: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
     for (f, n) in inv.iter() {
