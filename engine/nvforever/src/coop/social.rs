@@ -18,7 +18,7 @@ use super::{label, Coop};
 use bevy::prelude::*;
 use nvf_coop::action::{self, Action, Actions, GameRule, ANYONE};
 use nvf_coop::guard::{Ctx, Rate, Reason, Rule, Subject, Verdict};
-use nvf_coop::net::MAX_GUESTS;
+use nvf_coop::net::MAX_PEERS;
 use nvf_play::coop_social::duel::DELAY_MS;
 use nvf_play::coop_social::trade::{cost, PRICE_MAX};
 use nvf_play::coop_social::wire::Msg;
@@ -28,9 +28,9 @@ use std::time::{Duration, Instant};
 use nvf_play::coop_tables::{game, Tables, R};
 use nvf_play::world_marks::PingMsg;
 
-/// Players' ids: the host 0, the guests 1 to [`MAX_GUESTS`].
+/// Players' ids: the host 0, the guests 1 to [`MAX_PEERS`] (a dedicated server's).
 fn a_player(id: u32) -> bool {
-    id <= MAX_GUESTS as u32
+    id <= MAX_PEERS as u32
 }
 
 /// The duels and trades under way, as the host saw them begin: (nonce, inviter, invited),
@@ -48,7 +48,7 @@ struct OpenInner {
 }
 
 /// How many duels and trades the host remembers for each inviter [design: a duel and a
-/// trade at once; the players are few ([`MAX_GUESTS`]), so the whole is bounded too].
+/// trade at once; the players are bounded ([`MAX_PEERS`]), so the whole is bounded too].
 const OPEN_PER_INVITER: usize = 2;
 /// The least time between one player's invitations [design: one a second].
 const INVITE_GAP: Duration = Duration::from_secs(1);

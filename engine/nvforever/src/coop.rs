@@ -371,6 +371,10 @@ pub(crate) struct Coop {
     strays: Vec<u32>,
     /// References of players who left while knocked down: their knock-out is cleared.
     unknock: Vec<u32>,
+    /// FALLOUT RP: the names (co-op, character, roleplay) of players who went out of this
+    /// player's view on a busy server ([`Event::Away`]): their puppets are gone but they
+    /// are still in the game, and the names come back with them.
+    away: HashMap<u8, (String, Option<String>, Option<String>)>,
     swept_at: f32,
     /// A guest's: its own actors near the host that the host's world does not have, since
     /// when each has not been heard of, and those it disabled ([`not_in_hosts_world`]).
@@ -493,6 +497,7 @@ impl Coop {
             revived_by: None,
             strays: Vec::new(),
             unknock: Vec::new(),
+            away: HashMap::new(),
             swept_at: 0.0,
             unheard: HashMap::new(),
             hidden: HashSet::new(),
@@ -1926,7 +1931,14 @@ fn take_events(
                 refused_full = true;
             }
             Event::Joined { id, name } => {
+                let back = coop.away.remove(&id);
                 let p = coop.peers.entry(id).or_default();
+                // Back in view: the names it had before it went out of it.
+                if let Some((was, character, rp_name)) = back {
+                    p.name = was;
+                    p.character = character;
+                    p.rp_name = rp_name;
+                }
                 if !name.is_empty() && p.character.is_none() && p.rp_name.is_none() {
                     p.name = name;
                 }
@@ -2013,7 +2025,9 @@ fn take_events(
                     p.failed = false;
                 }
             }
-            Event::Left(id) => {
+            ref e @ (Event::Left(id) | Event::Away(id)) => {
+                // Away: out of this player's view on a busy server, not gone (no note).
+                let away = matches!(e, Event::Away(_));
                 let reference = coop.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id));
                 fighters.set_puppet(reference, None);
                 if let Some(w) = actor_world.as_deref() {
@@ -2029,9 +2043,14 @@ fn take_events(
                     if p.knocked {
                         coop.unknock.extend(p.references(id));
                     }
-                    if id != 0 {
+                    if away {
+                        coop.away.insert(id, (p.name, p.character, p.rp_name));
+                    } else if id != 0 {
                         notes.push(trf("{name} left", &[("name", &label(id, &p.name))]));
                     }
+                }
+                if !away {
+                    coop.away.remove(&id);
                 }
                 coop.state_logged.remove(&id);
                 coop.checks.forget(id);
