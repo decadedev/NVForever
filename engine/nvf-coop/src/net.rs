@@ -109,6 +109,12 @@ pub const GRACE: Duration = Duration::from_secs(120);
 pub const JOIN_GRACE: Duration = Duration::from_secs(10);
 /// How often a guest sends Hello while it has no answer.
 const HELLO_EVERY: Duration = Duration::from_millis(500);
+/// A guest's Hello again this soon after its Welcome, from the same address and with
+/// nothing yet on its reliable stream either way, is its Welcome lost or slow on the way:
+/// the host says Welcome again and keeps the stream [design: on a slow connection a join
+/// takes longer than [`HELLO_EVERY`], and starting the stream again sent the guest's whole
+/// snapshot twice; 64 players joining at once over 200 ms round trips did it to most].
+const WELCOME_AGAIN: Duration = Duration::from_secs(3);
 /// The network thread's tick.
 pub const TICK: Duration = Duration::from_millis(10);
 /// The longest name, in bytes.
@@ -809,11 +815,13 @@ struct Peer {
     /// The host's: the players this guest hears at the full rate in a crowd
     /// ([`Interest::close`], judged every [`CROWD_EVERY`]).
     close: Players,
+    /// The host's: when it last welcomed this guest.
+    welcomed: Option<Instant>,
 }
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { id, addr: None, token: 0, last_heard: now, spoke: false, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: 0, close: crate::interest::ALL }
+        Self { id, addr: None, token: 0, last_heard: now, spoke: false, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: 0, close: crate::interest::ALL, welcomed: None }
     }
 
     /// Keep `look`; whether it is new.
@@ -1691,7 +1699,26 @@ impl Session {
                 // (it keeps its slot: one address never holds two).
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
+                    if p.token == token
+                        && p.addr == Some(from)
+                        && p.name == name
+                        && p.welcomed
+                            .is_some_and(|w| now.saturating_duration_since(w) < WELCOME_AGAIN)
+                        && p.rel.untouched()
+                    {
+                        p.last_heard = now;
+                        let id = p.id;
+                        self.sock_send(
+                            &Msg::Welcome {
+                                id,
+                                proof: self.admission.answer(token, Some(id)),
+                            },
+                            from,
+                        );
+                        return;
+                    }
                     p.token = token;
+                    p.welcomed = Some(now);
                     p.addr = Some(from);
                     p.last_heard = now;
                     // A game started again counts its states from the start.
@@ -1727,7 +1754,7 @@ impl Session {
                 // started again kept that one).
                 let epoch = ((token as u16) ^ (new_token() as u16)) | 1;
                 self.guard.drop_guest(id);
-                self.peers.push(Peer { addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
+                self.peers.push(Peer { addr: Some(from), token, name: name.clone(), epoch, welcomed: Some(now), ..Peer::new(id, now) });
                 self.last_names = None;
                 self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)) }, from);
                 self.push_event(Event::Joined { id, name });
@@ -3362,6 +3389,41 @@ mod tests {
         assert_eq!(a.bad_messages(1), 0);
     }
 
+    /// A guest whose Welcome is slow says Hello again: the host welcomes it again and keeps
+    /// its reliable stream, so its snapshot does not go twice. Once anything went on the
+    /// stream, a Hello starts it again as ever.
+    #[test]
+    fn a_hello_again_during_a_slow_join_keeps_the_stream() {
+        let (hub, mut host, a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        let _ = host.take_events();
+        let Role::Guest { token, .. } = &a.role else {
+            panic!("a guest")
+        };
+        let hello = encode(&Msg::Hello {
+            token: *token,
+            lobby: 0,
+            proof: a.admission.hello(),
+            name: "A".into(),
+        });
+        let epoch = host.peers[0].epoch;
+        assert!(host.peers[0].rel.push(vec![1, 2, 3]));
+        raw.send_to(&hello, addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().contains(&Event::RelReset { id: 1 }));
+        assert_eq!(host.peers[0].epoch, epoch);
+        assert_eq!(host.peers[0].rel.pending(), 1);
+        // The guest acknowledges the item: the stream is in use, and a Hello now is the
+        // guest started again.
+        host.peers[0].rel.acked(1);
+        raw.send_to(&hello, addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
+        assert_ne!(host.peers[0].epoch, epoch);
+    }
+
     /// A guest's hits heard before its Hello again are not taken again after it.
     #[test]
     fn a_hits_late_copy_after_a_hello_is_not_taken_twice() {
@@ -3373,6 +3435,8 @@ mod tests {
         host.tick(clock);
         assert_eq!(host.take_events().iter().filter(|e| matches!(e, Event::Hit { .. })).count(), 1);
         let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
+        // Long enough after its Welcome to be the guest started again, not a slow join.
+        clock += WELCOME_AGAIN;
         raw.send_to(&encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into() }), addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
