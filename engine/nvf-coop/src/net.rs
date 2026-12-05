@@ -88,9 +88,15 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// 151: up to [`MAX_PEERS`] guests (a dedicated server's), the host's paged
 /// [`Msg::Names`], and [`Msg::Away`] (kind 41) for a player who left a guest's view
 /// ([`crate::interest`]).
+/// 153: [`Msg::Voice`] (kind 43), players' voices relayed by a dedicated server (FALLOUT
+/// RP's proximity voice and voice radio). (152 is the scale line's bundled states.)
 /// A game joins only a host of exactly its own version, so a build with the item and one
 /// without it never meet.
-pub const VERSION: u8 = 151;
+pub const VERSION: u8 = 153;
+/// The most bytes of one voice frame ([`Msg::Voice`]): an Opus packet of 20 ms of speech
+/// is 40 to 120 bytes at voice bit rates [design: well over the 24 kbit/s FALLOUT RP's
+/// client sends, 60 bytes a frame; a packet stays far under the link's MTU].
+pub const VOICE_FRAME_MAX: usize = 400;
 /// The guests a co-op host takes unless told otherwise ([`Session::set_capacity`]).
 pub const MAX_GUESTS: usize = 5;
 /// The most guests any host takes (a dedicated server's, [`Session::set_capacity`]), and
@@ -649,6 +655,14 @@ pub enum Msg {
     /// Player `id` left this guest's view ([`crate::interest`]): its puppet goes until its
     /// state comes again (host to guest).
     Away { id: u8 },
+    /// One frame of a player's voice: an Opus packet ([`VOICE_FRAME_MAX`] bytes at most),
+    /// sent once, never again (a late frame is worth nothing). A guest's to the host asks
+    /// for range `tier` (0 whisper, 1 normal, 2 shout) or, with `radio`, its radio
+    /// channel; its `id` and `gain` are not read (the host takes the sender). The host's to
+    /// a guest: speaker `id`'s frame, at `gain` (0-255, the host's choice for this
+    /// listener: distance, mutes), heard over the radio when `radio` [design: the host
+    /// decides who hears whom, never a client; FALLOUT RP's server, `voice.rs`].
+    Voice { id: u8, seq: u16, tier: u8, radio: bool, gain: u8, frame: Vec<u8> },
 }
 
 impl Msg {
@@ -678,6 +692,7 @@ impl Msg {
             Msg::Revive { .. } => Kind::Revive,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Away { .. } => Kind::Away,
+            Msg::Voice { .. } => Kind::Voice,
         }
     }
 }
@@ -755,6 +770,10 @@ pub enum Event {
     /// away, but it is still in the game (its name stays known), and it comes back with a
     /// [`Event::Joined`] when its state comes again.
     Away(u8),
+    /// A frame of player `id`'s voice ([`Msg::Voice`]): on the host, guest `id`'s, with
+    /// the range or radio it asks for (`gain` 0); on a guest, the host's relay of speaker
+    /// `id`'s, at the host's `gain` for this player.
+    Voice { id: u8, seq: u16, tier: u8, radio: bool, gain: u8, frame: Vec<u8> },
 }
 
 impl Event {
@@ -765,7 +784,7 @@ impl Event {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) | Event::Away(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
             Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice { .. } => None,
         }
     }
 
@@ -1290,6 +1309,32 @@ impl Session {
         for chunk in poses.chunks(ACTORS_PER_PACKET) {
             self.sock_send(&Msg::Actors { seq: self.world.actor_seq, ms, poses: chunk.to_vec() }, addr);
         }
+    }
+
+    /// A frame of this player's voice, to the host (guests only; nothing before the host
+    /// answered): `seq` numbers the speaker's frames, `tier` the range asked for (0-2),
+    /// `radio` the radio instead. Sent once ([`Msg::Voice`]). False when not sent (no
+    /// host yet, a host's own call, a frame over [`VOICE_FRAME_MAX`]).
+    pub fn send_voice(&mut self, seq: u16, tier: u8, radio: bool, frame: &[u8]) -> bool {
+        let Role::Guest { host: Some(host), id: Some(_), .. } = &self.role else { return false };
+        if frame.is_empty() || frame.len() > VOICE_FRAME_MAX || tier > 2 {
+            return false;
+        }
+        let host = *host;
+        self.sock_send(&Msg::Voice { id: 0, seq, tier, radio, gain: 0, frame: frame.to_vec() }, host);
+        true
+    }
+
+    /// Speaker `speaker`'s voice frame to guest `to`, at `gain` for that listener (host
+    /// only; the host's game chose who hears it). Sent once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_voice_to(&mut self, to: u8, speaker: u8, seq: u16, tier: u8, radio: bool, gain: u8, frame: &[u8]) -> bool {
+        if !self.is_host() || to == speaker || frame.is_empty() || frame.len() > VOICE_FRAME_MAX {
+            return false;
+        }
+        let Some(addr) = self.peers.iter().find(|p| p.id == to).and_then(|p| p.addr) else { return false };
+        self.sock_send(&Msg::Voice { id: speaker, seq, tier: tier.min(2), radio, gain, frame: frame.to_vec() }, addr);
+        true
     }
 
     /// Bytes sent to and heard from each player (the host: 0) so far, with the items
@@ -1884,6 +1929,16 @@ impl Session {
                     self.push_event(Event::ReviveAsked { by, target, perks });
                 }
             }
+            Msg::Voice { seq, tier, radio, frame, .. } => {
+                let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else { return };
+                p.last_heard = now;
+                p.spoke = true;
+                let id = p.id;
+                if std::mem::take(&mut p.lost) {
+                    self.push_event(Event::Back(id));
+                }
+                self.push_event(Event::Voice { id, seq, tier, radio, gain: 0, frame });
+            }
             // Dropped by the guard: only the host sends these.
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Away { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
@@ -2154,6 +2209,11 @@ impl Session {
             Msg::Revive { target, by, perks } => {
                 if Some(target) == me && self.world.heard_copies.first(revive_key(target, by, perks), now) {
                     self.push_event(Event::Revived { by, perks });
+                }
+            }
+            Msg::Voice { id: speaker, seq, tier, radio, gain, frame } => {
+                if Some(speaker) != me {
+                    self.push_event(Event::Voice { id: speaker, seq, tier, radio, gain, frame });
                 }
             }
             // A guest's messages, for the host only.
@@ -2456,6 +2516,17 @@ impl Link {
         self.with(|s| s.send_actors(to, poses));
     }
 
+    /// See [`Session::send_voice`].
+    pub fn send_voice(&self, seq: u16, tier: u8, radio: bool, frame: &[u8]) -> bool {
+        self.with(|s| s.send_voice(seq, tier, radio, frame))
+    }
+
+    /// See [`Session::send_voice_to`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_voice_to(&self, to: u8, speaker: u8, seq: u16, tier: u8, radio: bool, gain: u8, frame: &[u8]) -> bool {
+        self.with(|s| s.send_voice_to(to, speaker, seq, tier, radio, gain, frame))
+    }
+
     /// Stop without saying Bye: the game starts again (to load a save) and comes back
     /// with the same token before the host even marks it lost.
     pub fn abandon(mut self) {
@@ -2552,6 +2623,14 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         Msg::Who => b.push(6),
         Msg::Kicked { banned } => b.extend_from_slice(&[40, u8::from(*banned)]),
         Msg::Away { id } => b.extend_from_slice(&[41, *id]),
+        Msg::Voice { id, seq, tier, radio, gain, frame } => {
+            let frame = &frame[..frame.len().min(VOICE_FRAME_MAX)];
+            b.extend_from_slice(&[43, *id]);
+            b.extend_from_slice(&seq.to_le_bytes());
+            b.extend_from_slice(&[(*tier).min(2) | u8::from(*radio) << 2, *gain]);
+            b.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+            b.extend_from_slice(frame);
+        }
         Msg::Ping => b.push(7),
         Msg::Names { names } => {
             let names: Vec<_> = names.iter().take(MAX_PEERS + 1).collect();
@@ -2809,6 +2888,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         6 => Msg::Who,
         40 => Msg::Kicked { banned: r.u8()? != 0 },
         41 => Msg::Away { id: r.u8()? },
+        43 => {
+            let (id, seq, flags, gain) = (r.u8()?, r.u16()?, r.u8()?, r.u8()?);
+            let len = r.u16()? as usize;
+            if flags & !0b111 != 0 || flags & 0b11 > 2 || len == 0 || len > VOICE_FRAME_MAX {
+                return None;
+            }
+            Msg::Voice { id, seq, tier: flags & 0b11, radio: flags & 0b100 != 0, gain, frame: r.take(len)?.to_vec() }
+        }
         7 => Msg::Ping,
         8 => {
             let id = r.u8()?;
@@ -3687,6 +3774,55 @@ mod tests {
         assert!(decode(&encode(&Msg::Names { names: names.clone() })).is_some());
         assert_eq!(decode(&encode(&Msg::Away { id: 64 })), Some(Msg::Away { id: 64 }));
         assert!(names_pages(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn a_voice_frame_round_trips_and_its_bounds_hold() {
+        let m = Msg::Voice { id: 7, seq: 65_535, tier: 2, radio: true, gain: 180, frame: vec![0xA5; 61] };
+        assert_eq!(decode(&encode(&m)), Some(m));
+        let m = Msg::Voice { id: 0, seq: 1, tier: 0, radio: false, gain: 0, frame: vec![1; VOICE_FRAME_MAX] };
+        assert_eq!(decode(&encode(&m)), Some(m));
+        // Too long, empty, a tier past shout, unknown flags: none parse.
+        let mut long = encode(&Msg::Voice { id: 0, seq: 1, tier: 0, radio: false, gain: 0, frame: vec![1; 8] });
+        let at = MAGIC.len() + 1 + 6;
+        long[at..at + 2].copy_from_slice(&((VOICE_FRAME_MAX + 1) as u16).to_le_bytes());
+        long.resize(long.len() + VOICE_FRAME_MAX, 1);
+        assert_eq!(decode(&long), None);
+        let mut empty = encode(&Msg::Voice { id: 0, seq: 1, tier: 0, radio: false, gain: 0, frame: vec![1] });
+        empty[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+        empty.pop();
+        assert_eq!(decode(&empty), None);
+        for flags in [3u8, 8, 0x80] {
+            let mut b = encode(&Msg::Voice { id: 0, seq: 1, tier: 0, radio: false, gain: 0, frame: vec![1] });
+            b[MAGIC.len() + 1 + 4] = flags;
+            assert_eq!(decode(&b), None, "flags {flags}");
+        }
+    }
+
+    /// A guest's voice reaches the host with the sender's id and the range it asked for;
+    /// the host's relay reaches the listener it picks, at its gain, and nobody else.
+    #[test]
+    fn voice_goes_to_the_host_and_on_to_the_listeners_it_picks() {
+        let (mut host, mut guests, _) = host_and(3);
+        let mut clock = Instant::now();
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        run(&mut all, &mut clock, Duration::from_millis(20), |seen| seen[1..].iter().all(|s| welcomed(s)));
+        let ids: Vec<u8> = guests.iter().map(|g| g.id().unwrap()).collect();
+        assert!(guests[0].send_voice(9, 1, false, &[1, 2, 3]));
+        assert!(!guests[0].send_voice(10, 3, false, &[1]), "a tier past shout");
+        assert!(!guests[0].send_voice(10, 1, false, &vec![1; VOICE_FRAME_MAX + 1]), "too long");
+        assert!(!host.send_voice(1, 1, false, &[1]), "the host relays, it does not speak");
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        let seen = settle(&mut all, &mut clock, Duration::from_millis(20));
+        let heard: Vec<&Event> = seen[0].iter().filter(|e| matches!(e, Event::Voice { .. })).collect();
+        assert_eq!(heard, vec![&Event::Voice { id: ids[0], seq: 9, tier: 1, radio: false, gain: 0, frame: vec![1, 2, 3] }]);
+        assert!(host.send_voice_to(ids[1], ids[0], 9, 1, true, 200, &[1, 2, 3]));
+        assert!(!host.send_voice_to(ids[0], ids[0], 9, 1, false, 200, &[1]), "never back to the speaker");
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        let seen = settle(&mut all, &mut clock, Duration::from_millis(20));
+        let voices = |s: &[Event]| s.iter().filter(|e| matches!(e, Event::Voice { .. })).cloned().collect::<Vec<_>>();
+        assert_eq!(voices(&seen[2]), vec![Event::Voice { id: ids[0], seq: 9, tier: 1, radio: true, gain: 200, frame: vec![1, 2, 3] }]);
+        assert!(voices(&seen[1]).is_empty() && voices(&seen[3]).is_empty());
     }
 
     /// Guests that are welcomed and have said where they are, by interest.

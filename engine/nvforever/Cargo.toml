@@ -35,6 +35,8 @@ nvf-play.workspace = true
 # The bounce light volume the lighting reads, and its read on the CPU (rtgi_volume.rs, #3009).
 nvf-rtgi.workspace = true
 nvf-coop.workspace = true
+# FALLOUT RP: voice chat's codec, jitter buffer and microphone (coop/voice.rs).
+nvf-voip.workspace = true
 # Online lobby codes as players type them (co-op's join screen, coop/connect.rs).
 nvf-signal = { path = "../../crates/nvf-signal" }
 # The matchmaking service run inside the game for offline tests (NVF_COOP_SIGNAL=local,

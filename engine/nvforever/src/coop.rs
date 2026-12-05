@@ -187,6 +187,8 @@ mod scene;
 mod social;
 mod story;
 mod syncing;
+// FALLOUT RP: voice chat with the dedicated server's other players.
+pub(crate) mod voice;
 
 pub use connect::set_load_order;
 pub use leave::HoldLeave;
@@ -568,6 +570,7 @@ impl Plugin for CoopPlugin {
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
             .add_plugins(nvf_play::coop_progress::CoopProgressPlugin)
+            .add_plugins(voice::VoicePlugin)
             .add_systems(
                 PostStartup,
                 (move |mut s: ResMut<CoopSwitch>| {
@@ -1926,6 +1929,12 @@ fn take_events(
                 coop.joining = Joining::Found;
                 notes.push(trf("Joined the host's game as player {n}", &[("n", &(id + 1))]));
             }
+            Event::Voice { id, seq, tier: _, radio, gain, frame } => {
+                // FALLOUT RP: a voice the server relayed to this player (`voice`).
+                if !is_host {
+                    voice::heard(id, seq, gain, radio, &frame);
+                }
+            }
             Event::Refused => {
                 notes.push(tr("The host's game is full").into());
                 refused_full = true;
@@ -2026,6 +2035,7 @@ fn take_events(
                 }
             }
             ref e @ (Event::Left(id) | Event::Away(id)) => {
+                voice::forget(id);
                 // Away: out of this player's view on a busy server, not gone (no note).
                 let away = matches!(e, Event::Away(_));
                 let reference = coop.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id));
