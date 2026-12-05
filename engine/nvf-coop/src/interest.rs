@@ -68,7 +68,7 @@ impl Interest {
             return ALL;
         }
         near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        near.iter().take(usize::from(self.crowd)).fold(0, |set, (_, id)| set | bit(*id))
+        near.iter().take(usize::from(self.crowd)).fold(Players::NONE, |set, (_, id)| set.with(*id))
     }
 
     /// How `viewer` hears `subject` ([`Tier`]); `held`: the viewer has it in view now.
@@ -121,20 +121,48 @@ pub fn ring(a: [f32; 3], b: [f32; 3]) -> u32 {
 }
 
 /// Every player ([`Interest::close`] with no crowd).
-pub const ALL: Players = Players::MAX;
+pub const ALL: Players = Players::ALL;
 
 fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (x, y, z) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
     x * x + y * y + z * z
 }
 
-/// A player id's bit in a set of players ([`Players`]).
-pub fn bit(id: u8) -> u128 {
-    1u128.checked_shl(u32::from(id)).unwrap_or(0)
-}
+/// A set of players by id, every id a `u8` can hold [design: a fixed 32 bytes a guest,
+/// no allocation, so the host's checks per state stay a few instructions at any count].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Players([u64; 4]);
 
-/// A set of players by id, 0 to 127.
-pub type Players = u128;
+impl Players {
+    pub const NONE: Players = Players([0; 4]);
+    pub const ALL: Players = Players([u64::MAX; 4]);
+
+    pub fn has(&self, id: u8) -> bool {
+        self.0[usize::from(id >> 6)] & (1 << (id & 63)) != 0
+    }
+
+    pub fn add(&mut self, id: u8) {
+        self.0[usize::from(id >> 6)] |= 1 << (id & 63);
+    }
+
+    pub fn remove(&mut self, id: u8) {
+        self.0[usize::from(id >> 6)] &= !(1 << (id & 63));
+    }
+
+    /// This set with `id` in it.
+    pub fn with(mut self, id: u8) -> Players {
+        self.add(id);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Players::NONE
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -191,16 +219,24 @@ mod tests {
         let me = at(WASTE, 0.0, 0.0);
         let others: Vec<(u8, PlayerState)> = (1..=6u8).map(|id| (id, at(WASTE, f32::from(id) * 100.0, 0.0))).chain([(9, at(WASTE, CELL * 3.0, 0.0))]).collect();
         let close = i.close(&me, others.iter().map(|(id, s)| (*id, s)));
-        assert_eq!(close, bit(1) | bit(2) | bit(3));
+        assert_eq!(close, Players::NONE.with(1).with(2).with(3));
         // Few enough near ones (the far one does not count): all.
         assert_eq!(i.close(&me, others.iter().take(3).chain(others.iter().skip(6)).map(|(id, s)| (*id, s))), ALL);
         assert_eq!(Interest { crowd: 0, ..i }.close(&me, others.iter().map(|(id, s)| (*id, s))), ALL);
     }
 
     #[test]
-    fn player_bits() {
-        assert_eq!(bit(0), 1);
-        assert_eq!(bit(64), 1u128 << 64);
-        assert_eq!(bit(200), 0);
+    fn player_sets_hold_every_id() {
+        let mut s = Players::NONE;
+        for id in [0u8, 63, 64, 127, 128, 200, 254, 255] {
+            assert!(!s.has(id));
+            s.add(id);
+            assert!(s.has(id));
+        }
+        assert_eq!(s.len(), 8);
+        s.remove(200);
+        assert!(!s.has(200) && s.has(254));
+        assert!((0..=255u8).all(|id| ALL.has(id)));
+        assert!(Players::NONE.is_empty());
     }
 }
