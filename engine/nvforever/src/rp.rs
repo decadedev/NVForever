@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod devctl;
 pub mod sync;
+pub mod ui;
 pub mod world;
 
 use bevy::prelude::*;
@@ -13,6 +14,6 @@ pub struct RpPlugin;
 
 impl Plugin for RpPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((devctl::DevCtlPlugin, sync::RpSyncPlugin, chat::RpChatPlugin, world::RpWorldPlugin));
+        app.add_plugins((devctl::DevCtlPlugin, sync::RpSyncPlugin, chat::RpChatPlugin, world::RpWorldPlugin, ui::RpUiPlugin));
     }
 }

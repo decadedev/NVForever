@@ -1731,6 +1731,12 @@ pub struct KeyboardCapture(pub bool);
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextFieldOpen(pub bool);
 
+/// A game mode's own window or wheel is up while the world goes on (FALLOUT RP's windows
+/// and action wheel): the pointer is free to work it, so the view does not turn with the
+/// mouse, as with the Pip-Boy glance (`crate::player`'s pointer rule) [design].
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayPointer(pub bool);
+
 /// Presses follow [`InputDevice`]; releases query both devices [design, #2200].
 /// While the console's free camera flies (`crate::free_cam`) its
 /// keys are the camera's: no control reads as pressed; while a text field has the keys
