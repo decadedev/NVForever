@@ -607,6 +607,7 @@ impl Plugin for CoopPlugin {
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
             )
+            .add_systems(Update, share_world.before(nvf_play::PlaySet::Input))
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
             .add_systems(Update, (track_place, hand_over_on_load))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
@@ -1600,6 +1601,18 @@ struct Doing<'w> {
     pipboy: Option<Res<'w, nvf_play::pipboy::PipBoy>>,
     /// The emote this player plays (`emote_play`).
     emote: Option<Res<'w, crate::emote_play::LocalEmote>>,
+}
+
+/// While the link is up (hosting, joined, or on a FALLOUT RP server) the world is shared:
+/// no menu holds it (`nvf_play::pause::SharedWorld`), so a player who opens Esc or any
+/// other menu mid-jump comes down for everyone [owner 2026-12-05].
+fn share_world(coop: Res<Coop>, shared: Option<ResMut<nvf_play::pause::SharedWorld>>) {
+    let Some(mut shared) = shared else { return };
+    let on = coop.link.is_some();
+    if shared.0 != on {
+        info!("co-op: the world is {}", if on { "shared: menus no longer hold it" } else { "this game's own again: menus hold it" });
+        shared.0 = on;
+    }
 }
 
 /// This player's state, for the others: where it is, what it holds and wears, what it

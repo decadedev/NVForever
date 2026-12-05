@@ -1607,15 +1607,23 @@ fn step(
     (mut seat, mut landed): (ResMut<crate::furniture::PlayerSeat>, MessageWriter<crate::rumble::Landed>),
     (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
-    (tweaks, mut control): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<PlayerControl>>),
+    (tweaks, mut control, shared): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<PlayerControl>>, Option<Res<crate::pause::SharedWorld>>),
 ) {
-    if *state.get() != PlayState::Playing {
+    let shared = shared.is_some_and(|s| s.0);
+    if !steps_under(*state.get(), shared) {
         // No time reaches the stepper while not playing, so nothing steps; its remainder is
         // kept, and with it the share of a step everything is drawn at (`draw_alpha`), so
         // nothing drawn between steps shifts when a menu opens or closes. (Zeroed, it drew
         // every actor, corpse and moved clutter at its pose before the last step under a
         // menu, and a frame later back where it was.)
         return;
+    }
+    if *state.get() != PlayState::Playing {
+        // A shared world under a menu (`crate::pause::SharedWorld`): the world steps on
+        // and the body with it, but no key reaches it (`read_input` left the intent
+        // neutral): a jump comes down, a fall lands, a walk glides to a stop. Sneaking is
+        // the player's toggle, kept, so the body does not stand up behind the menu.
+        neutral_under_menu(&mut intent, control.as_deref().map(|c| c.sneak));
     }
     // Measuring: the frame's time, always, for the physics rate's guard (`PhysRate`); with
     // `--log-frame-times` each step's time and the counts too, into `PhysLoad`.
@@ -1959,6 +1967,25 @@ fn step(
     }
 }
 
+/// Whether the player's body steps in `state`: while playing, and in a shared world
+/// (`crate::pause::SharedWorld`, a co-op lobby or a FALLOUT RP server) under every menu
+/// too, so no menu holds a jump in the air. A loading screen holds it always: the cells
+/// it stands on are on their way.
+pub fn steps_under(state: PlayState, shared: bool) -> bool {
+    state == PlayState::Playing || (shared && state != PlayState::Loading)
+}
+
+/// The movement a menu leaves the body in a shared world: no walking, strafing or jump;
+/// the player's sneak toggle kept as it was (`sneak`, the controls' own) when known.
+pub fn neutral_under_menu(intent: &mut MoveIntent, sneak: Option<bool>) {
+    intent.forward = 0.0;
+    intent.right = 0.0;
+    intent.jump = false;
+    if let Some(s) = sneak {
+        intent.sneak = s;
+    }
+}
+
 /// The actors another system walks, by the velocity it gave each: their moves planned at
 /// once on the compute pool (`PhysWorld::plan_move`, which only reads the world), then put
 /// into the world in turn, as each would have been alone.
@@ -2138,6 +2165,25 @@ fn log_status(time: Res<Time>, phys: Res<PhysState>, player: Res<Player>, mut st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shared_world_steps_the_body_under_menus_with_no_keys() {
+        use crate::PlayState::*;
+        assert!(steps_under(Playing, false));
+        assert!(!steps_under(Menu, false));
+        assert!(!steps_under(Dialogue, false));
+        assert!(!steps_under(Loading, false));
+        assert!(steps_under(Playing, true));
+        assert!(steps_under(Menu, true));
+        assert!(steps_under(Dialogue, true));
+        assert!(!steps_under(Loading, true), "a loading screen holds it: its cells are coming");
+        let mut i = MoveIntent { forward: 1.0, right: -1.0, walk: true, sneak: false, jump: true, analog_scale: 1.0 };
+        neutral_under_menu(&mut i, Some(true));
+        assert_eq!((i.forward, i.right, i.jump, i.sneak), (0.0, 0.0, false, true));
+        let mut i = MoveIntent { sneak: true, ..MoveIntent::default() };
+        neutral_under_menu(&mut i, None);
+        assert!(i.sneak, "no controls: the intent's own sneak stays");
+    }
+
     use super::*;
     include!("player/main_input_union_tests.rs");
     use std::f32::consts::{FRAC_PI_2, PI};
