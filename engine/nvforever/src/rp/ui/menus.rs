@@ -1,4 +1,5 @@
-//! FALLOUT RP's windows (tools, certifications, stash, contracts) on the widget kit, worked
+//! FALLOUT RP's windows (characters, professions, tools, certifications, stash, the job
+//! board, a merchant, a work station's recipes) on the widget kit, worked
 //! through the chat commands the server already answers (server/PROTOCOL.md). The window
 //! sends the command a player would type (`/certs`, `/stash take ...`), takes the server's
 //! answer to the asker (a chat line with no speaker, `ch` "me") and shows it as rows:
@@ -11,11 +12,15 @@
 //!   window always shows the server's state, never a guess.
 //! - A step that cannot be taken back (giving up a certification, abandoning a contract)
 //!   asks for a second click within [`CONFIRM_SECS`].
+//! - A button that needs words (a new character's name) opens a field in the window: typing
+//!   goes there, Enter sends, Esc puts it away.
+//! - Some answers come only as the work's progress line (a single craft): such a button
+//!   takes no answer within [`QUIET_SECS`] as done.
 //!
 //! This is the model, without Bevy: time comes in as seconds, out go [`Effect`]s. The
 //! commands' names are in [`spec`], in one place, so a server change is one edit.
 
-use super::kit::{Button, Hit, ListState, Quantity, Row, Window};
+use super::kit::{Button, Field, Hit, ListState, Quantity, Row, Window};
 
 /// After the first line of an answer, how long more lines of it may take, seconds.
 pub const GATHER_SECS: f32 = 0.35;
@@ -26,6 +31,10 @@ pub const CONFIRM_SECS: f32 = 3.0;
 /// How long the server's answer to a button stays on the status line before the list's own
 /// line comes back.
 pub const SAID_SECS: f32 = 6.0;
+/// How long a button whose answer may be only the progress line waits for words.
+pub const QUIET_SECS: f32 = 1.2;
+/// The most letters a field takes (the server's names are up to 32).
+pub const FIELD_MAX: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MenuId {
@@ -33,10 +42,18 @@ pub enum MenuId {
     Certs,
     Stash,
     Contracts,
+    /// A merchant within reach: what it buys and sells.
+    Merchant,
+    /// A work station within reach: what it makes.
+    Craft,
+    /// The player's professions: levels, tools.
+    Skills,
+    /// The account's characters: play one, make one, change the look.
+    Chars,
 }
 
 impl MenuId {
-    pub const ALL: [MenuId; 4] = [MenuId::Tools, MenuId::Certs, MenuId::Stash, MenuId::Contracts];
+    pub const ALL: [MenuId; 8] = [MenuId::Tools, MenuId::Certs, MenuId::Stash, MenuId::Contracts, MenuId::Merchant, MenuId::Craft, MenuId::Skills, MenuId::Chars];
 
     pub fn title(self) -> &'static str {
         spec(self).title
@@ -49,6 +66,10 @@ impl MenuId {
             MenuId::Certs => "certs",
             MenuId::Stash => "stash",
             MenuId::Contracts => "contracts",
+            MenuId::Merchant => "merchant",
+            MenuId::Craft => "craft",
+            MenuId::Skills => "skills",
+            MenuId::Chars => "chars",
         }
     }
 
@@ -71,6 +92,33 @@ pub enum Parse {
     Board(BoardPart),
     /// The player's own contracts (`/contracts`): `#n at board: ...`, one line each.
     Mine,
+    /// A merchant's lines (`/prices`): `Item: pays P, sells for A (S in stock)`.
+    Prices(Trade),
+    /// A station's recipes (`/recipes`): `key: Name | inputs | Skill L, S s, X XP | can`.
+    Recipes,
+    /// Professions (`/skills`): `Mining 12 (Apprentice, 1234 XP, next at 1500)`.
+    Skills,
+    /// Characters (`/chars`): `1* Name (3 h) | 2 Name (0 h) | 2 of 5`.
+    Chars,
+}
+
+/// Which side of a merchant a tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trade {
+    Buy,
+    Sell,
+}
+
+/// What a button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Does {
+    /// Sends its command.
+    Send,
+    /// Opens a field with this hint; Enter sends the command with `{text}` as typed.
+    Text(&'static str),
+    /// Runs a line in the game's console (the look opens the game's own character creator)
+    /// and closes the window.
+    Console,
 }
 
 /// Which lines of a job board a tab shows.
@@ -91,6 +139,10 @@ pub struct Act {
     pub needs_row: bool,
     /// Cannot be taken back: drawn as a warning, asks for a second click.
     pub warn: bool,
+    /// What it does.
+    pub does: Does,
+    /// The answer may be only the progress line: no words within [`QUIET_SECS`] say this.
+    pub quiet: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,7 +165,27 @@ pub struct Spec {
 }
 
 const fn act(label: &'static str, command: &'static str, warn: bool) -> Act {
-    Act { label, command, needs_row: true, warn }
+    Act { label, command, needs_row: true, warn, does: Does::Send, quiet: None }
+}
+
+/// A button that needs no row.
+const fn free(label: &'static str, command: &'static str) -> Act {
+    Act { label, command, needs_row: false, warn: false, does: Does::Send, quiet: None }
+}
+
+/// A button whose answer may be only the progress line.
+const fn quiet(label: &'static str, command: &'static str, needs_row: bool, said: &'static str) -> Act {
+    Act { label, command, needs_row, warn: false, does: Does::Send, quiet: Some(said) }
+}
+
+/// A button that asks for words first.
+const fn words(label: &'static str, command: &'static str, hint: &'static str) -> Act {
+    Act { label, command, needs_row: false, warn: false, does: Does::Text(hint), quiet: None }
+}
+
+/// A button that runs a console line.
+const fn console(label: &'static str, line: &'static str) -> Act {
+    Act { label, command: line, needs_row: false, warn: false, does: Does::Console, quiet: None }
 }
 
 /// Every window: its tabs, commands and buttons.
@@ -144,11 +216,55 @@ pub fn spec(id: MenuId) -> &'static Spec {
             Tab { name: "Mine", list: "/contracts", parse: Parse::Mine, acts: &[act("Cancel", "/contract cancel {key}", true)], counted: false, empty: "You have no contracts." },
         ],
     };
+    // A merchant within reach (E at its counter). Sell all sells every one carried.
+    const MERCHANT: Spec = Spec {
+        title: "Merchant",
+        tabs: &[
+            Tab { name: "Buy", list: "/prices", parse: Parse::Prices(Trade::Buy), acts: &[act("Buy", "/buy {key} {n}", false)], counted: true, empty: "Nothing for sale here." },
+            Tab { name: "Sell", list: "/prices", parse: Parse::Prices(Trade::Sell), acts: &[act("Sell", "/sell {key} {n}", false), act("Sell all", "/sell {key} all", false)], counted: true, empty: "They buy nothing here." },
+        ],
+    };
+    // A work station within reach (E at it): its recipes; Make starts a batch.
+    const CRAFT: Spec = Spec {
+        title: "Work Station",
+        tabs: &[Tab {
+            name: "Recipes",
+            list: "/recipes",
+            parse: Parse::Recipes,
+            acts: &[quiet("Make", "/craft {key} {n}", true, "Working: the progress shows over the crosshair."), free("Stop", "/craft stop")],
+            counted: true,
+            empty: "No work station within reach.",
+        }],
+    };
+    const SKILLS: Spec = Spec {
+        title: "Professions",
+        tabs: &[
+            Tab { name: "Skills", list: "/skills", parse: Parse::Skills, acts: &[], counted: false, empty: "No profession trained yet." },
+            Tab { name: "Tools", list: "/tools", parse: Parse::Items, acts: &[], counted: false, empty: "You carry no tools." },
+        ],
+    };
+    // The account's characters. The look is the game's own character creator; the server
+    // keeping it per character is asked of core (COLLABORATION.md).
+    const CHARS: Spec = Spec {
+        title: "Characters",
+        tabs: &[Tab {
+            name: "Characters",
+            list: "/chars",
+            parse: Parse::Chars,
+            acts: &[act("Play", "/char {key}", false), words("New", "/newchar {text}", "Name (First Last)"), console("Look", "ShowRaceMenu")],
+            counted: false,
+            empty: "Your characters have not loaded yet.",
+        }],
+    };
     match id {
         MenuId::Tools => &TOOLS,
         MenuId::Certs => &CERTS,
         MenuId::Stash => &STASH,
         MenuId::Contracts => &CONTRACTS,
+        MenuId::Merchant => &MERCHANT,
+        MenuId::Craft => &CRAFT,
+        MenuId::Skills => &SKILLS,
+        MenuId::Chars => &CHARS,
     }
 }
 
@@ -308,9 +424,145 @@ pub fn parse_mine(reply: &str) -> Parsed {
     out
 }
 
-/// The count a row shows as `xN`.
+/// A merchant's lines (`/prices`), one side of them. The head (`Name (till N caps): /buy
+/// ...`) is the status; the command hints are left out.
+pub fn parse_prices(lines: &[String], side: Trade) -> Parsed {
+    let mut out = Parsed::default();
+    for line in lines {
+        let line = line.trim();
+        if let Some(i) = line.find("): /") {
+            out.status = line[..=i].to_string();
+            continue;
+        }
+        let Some((name, terms)) = line.split_once(": ") else {
+            if out.status.is_empty() {
+                out.status = line.to_string();
+            }
+            continue;
+        };
+        let mut pays = None;
+        let mut asks = None;
+        for t in terms.split(", ") {
+            if let Some(p) = t.strip_prefix("pays ") {
+                pays = p.trim().parse::<u32>().ok();
+            } else if let Some(rest) = t.strip_prefix("sells for ") {
+                let (price, stock) = rest.split_once(" (").unwrap_or((rest, ""));
+                let stock = stock.split(' ').next().and_then(|n| n.parse::<u32>().ok());
+                asks = price.trim().parse::<u32>().ok().map(|p| (p, stock));
+            }
+        }
+        let row = match (side, pays, asks) {
+            (Trade::Sell, Some(p), _) => Row { key: Some(name.to_string()), text: name.to_string(), right: format!("{p}c"), tip: line.to_string(), ..Row::default() },
+            (Trade::Buy, _, Some((p, stock))) => {
+                let right = match stock {
+                    Some(n) => format!("{p}c  x{n}"),
+                    None => format!("{p}c"),
+                };
+                Row { key: Some(name.to_string()), text: name.to_string(), right, tip: line.to_string(), dim: stock == Some(0), ..Row::default() }
+            }
+            _ => continue,
+        };
+        out.rows.push(row);
+    }
+    out
+}
+
+/// A station's recipes (`/recipes`): a head (`Smelter makes (3): /craft ...`) and a line a
+/// recipe, `key: Name | inputs | Skill L, S s, X XP | can`.
+pub fn parse_recipes(lines: &[String]) -> Parsed {
+    let mut out = Parsed::default();
+    for line in lines {
+        let line = line.trim();
+        if let Some(i) = line.find(" makes (") {
+            let n: String = line[i + 8..].chars().take_while(char::is_ascii_digit).collect();
+            out.status = format!("{}: {n} recipes", &line[..i]);
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(2, ": ").collect();
+        let (Some(key), Some(rest)) = (parts.first(), parts.get(1)) else {
+            out.status = line.to_string();
+            continue;
+        };
+        if key.contains(' ') {
+            out.status = line.to_string();
+            continue;
+        }
+        let fields: Vec<&str> = rest.split(" | ").map(str::trim).collect();
+        let name = fields.first().copied().unwrap_or(rest);
+        let can = fields.last().copied().unwrap_or("");
+        let (right, dim) = if let Some(n) = can.strip_prefix("you can make ") {
+            let n = n.trim().parse::<u32>().unwrap_or(0);
+            (format!("x{n}"), n == 0)
+        } else if can.starts_with("master recipe") {
+            ("Master".to_string(), true)
+        } else {
+            let n: String = can.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+            (if n.is_empty() { String::new() } else { format!("Lv {n}") }, true)
+        };
+        out.rows.push(Row { key: Some(key.to_string()), text: name.to_string(), right, tip: fields[1..].join(". "), dim, ..Row::default() });
+    }
+    out
+}
+
+/// Professions (`/skills`): `Mining 12 (Apprentice, 1234 XP, next at 1500)`, ` | ` between.
+/// When the server adds `level at N` to an item, a bar shows the way to the next level.
+pub fn parse_skills(reply: &str) -> Parsed {
+    let mut out = Parsed::default();
+    for item in reply.split(" | ").map(str::trim).filter(|s| !s.is_empty()) {
+        let (head, detail) = name_and_detail(item);
+        let Some((name, level)) = head.rsplit_once(' ').filter(|(_, l)| l.parse::<u32>().is_ok()) else {
+            out.status = item.to_string();
+            continue;
+        };
+        let figure = |word: &str| -> Option<f32> {
+            let i = detail.find(word)?;
+            detail[i + word.len()..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()
+        };
+        let xp = detail.split(", ").find_map(|p| p.strip_suffix(" XP")).and_then(|n| n.trim().parse::<f32>().ok());
+        let progress = match (xp, figure("level at "), figure("next at ")) {
+            (Some(x), Some(from), Some(to)) if to > from => Some(((x - from) / (to - from)).clamp(0.0, 1.0)),
+            _ => None,
+        };
+        let rank = detail.split(", ").next().unwrap_or("").to_string();
+        let text = if rank.is_empty() { name.to_string() } else { format!("{name}, {rank}") };
+        out.rows.push(Row { key: None, text, right: format!("Lv {level}"), tip: item.to_string(), progress, ..Row::default() });
+    }
+    out
+}
+
+/// Characters (`/chars`): `1* Name (3 h) | 2 Name (0 h) | 2 of 5 | /char <n> ...`. The one
+/// played is marked `*`.
+pub fn parse_chars(reply: &str) -> Parsed {
+    let mut out = Parsed::default();
+    let mut status = Vec::new();
+    for item in reply.split(" | ").map(str::trim).filter(|s| !s.is_empty()) {
+        let digits: String = item.chars().take_while(char::is_ascii_digit).collect();
+        let rest = &item[digits.len()..];
+        let playing = rest.starts_with('*');
+        let rest = rest.trim_start_matches('*');
+        if digits.is_empty() || !rest.starts_with(' ') || rest.trim_start().starts_with("of ") {
+            if !item.starts_with('/') {
+                status.push(item.to_string());
+            }
+            continue;
+        }
+        let (name, detail) = name_and_detail(rest.trim());
+        let right = if playing { "Playing".to_string() } else { detail.clone() };
+        out.rows.push(Row { key: Some(digits), text: name, right, tip: item.to_string(), ..Row::default() });
+    }
+    out.status = status.join("  ");
+    out
+}
+
+/// The count a row shows as `xN` (its last word).
 pub fn count_of(row: &Row) -> Option<u32> {
-    row.right.strip_prefix('x').and_then(|n| n.parse().ok())
+    row.right.split_whitespace().last()?.strip_prefix('x')?.parse().ok()
+}
+
+/// How many of `name` the player carries, by the game's names.
+fn held(carried: &[(u32, i32, String)], name: &str) -> Option<u32> {
+    let n: i64 = carried.iter().filter(|(_, _, s)| s.eq_ignore_ascii_case(name)).map(|(_, n, _)| i64::from(*n)).sum();
+    (n > 0).then(|| n.min(i64::from(u32::MAX)) as u32)
 }
 
 /// The player's inventory as rows: (form, count, name); the key is the form in hex.
@@ -325,11 +577,19 @@ pub fn command(act: &Act, key: &str, n: u32) -> String {
     act.command.replace("{key}", key).replace("{n}", &n.to_string())
 }
 
+/// What may be typed into a field: printable, and `{` `}` never (they are the commands'
+/// places).
+fn typeable(c: char) -> bool {
+    !c.is_control() && c != '{' && c != '}'
+}
+
 /// What the window asks the rest of the game to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Send this line to the server, as typed chat.
     Send(String),
+    /// Run this line in the game's console.
+    Console(String),
     Close,
     /// A sound: the window opened, the selection moved, a button worked, a refusal.
     Sound(Cue),
@@ -354,6 +614,8 @@ enum Purpose {
 #[derive(Clone, Debug, PartialEq)]
 struct Request {
     purpose: Purpose,
+    /// No words within [`QUIET_SECS`] say this (the answer was the progress line).
+    quiet: Option<&'static str>,
     /// A list asked for by a tab the player has since left: its answer is still taken (it
     /// is not chat), but it lists nothing and holds nothing up.
     stale: bool,
@@ -381,12 +643,14 @@ pub struct Open {
     confirm: Option<(usize, String, f32)>,
     /// The player's inventory for a carried tab: (form, count, name).
     carried: Vec<(u32, i32, String)>,
+    /// A field being typed into: the button it is for and the words so far.
+    pub entry: Option<(usize, String)>,
 }
 
 impl Open {
     /// Open `id` at time `now`: the window and what it sends first.
     pub fn new(id: MenuId, now: f32) -> (Open, Vec<Effect>) {
-        let mut o = Open { id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new() };
+        let mut o = Open { id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new(), entry: None };
         let mut fx = vec![Effect::Sound(Cue::Open)];
         fx.extend(o.refresh(now));
         (o, fx)
@@ -415,7 +679,7 @@ impl Open {
             self.fit_quantity();
             return Vec::new();
         }
-        self.waiting = Some(Request { purpose: Purpose::List, stale: false, sent: now, lines: Vec::new(), last: None });
+        self.waiting = Some(Request { purpose: Purpose::List, quiet: None, stale: false, sent: now, lines: Vec::new(), last: None });
         vec![Effect::Send(tab.list.to_string())]
     }
 
@@ -425,11 +689,80 @@ impl Open {
             return;
         }
         self.carried = carried;
-        if self.tab_spec().parse == Parse::Carried {
-            self.rows = carried_rows(&self.carried);
-            self.list.fit(self.rows.len(), super::kit::size::ROWS);
-            self.fit_quantity();
+        match self.tab_spec().parse {
+            Parse::Carried => {
+                self.rows = carried_rows(&self.carried);
+                self.list.fit(self.rows.len(), super::kit::size::ROWS);
+                self.fit_quantity();
+            }
+            Parse::Prices(Trade::Sell) => {
+                self.mark_held();
+                self.fit_quantity();
+            }
+            _ => {}
         }
+    }
+
+    /// The tab shows what the player carries (the game's inventory is read for it).
+    pub fn needs_carried(&self) -> bool {
+        matches!(self.tab_spec().parse, Parse::Carried | Parse::Prices(Trade::Sell))
+    }
+
+    /// On a merchant's sell tab: each row's count is how many the player carries.
+    fn mark_held(&mut self) {
+        for row in &mut self.rows {
+            let price = row.right.split_whitespace().next().unwrap_or("").to_string();
+            row.right = match held(&self.carried, &row.text) {
+                Some(n) => format!("{price}  x{n}"),
+                None => price,
+            };
+            row.dim = !self.carried.is_empty() && held(&self.carried, &row.text).is_none();
+        }
+    }
+
+    /// A field is open: typing goes to it.
+    pub fn typing(&self) -> bool {
+        self.entry.is_some()
+    }
+
+    /// Typed text, into the open field.
+    pub fn type_text(&mut self, t: &str) {
+        let Some((_, text)) = self.entry.as_mut() else { return };
+        for c in t.chars().filter(|c| typeable(*c)) {
+            if text.chars().count() < FIELD_MAX {
+                text.push(c);
+            }
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some((_, text)) = self.entry.as_mut() {
+            text.pop();
+        }
+    }
+
+    /// Esc in a field: it goes, the window stays.
+    pub fn cancel_entry(&mut self) -> Vec<Effect> {
+        match self.entry.take() {
+            Some(_) => vec![Effect::Sound(Cue::Close)],
+            None => Vec::new(),
+        }
+    }
+
+    /// Enter in a field: its button's command with the words.
+    pub fn submit_entry(&mut self, now: f32) -> Vec<Effect> {
+        let Some((b, text)) = self.entry.clone() else { return Vec::new() };
+        let text = text.trim().to_string();
+        let Some(act) = self.tab_spec().acts.get(b).copied() else {
+            self.entry = None;
+            return Vec::new();
+        };
+        if text.is_empty() || self.waiting() {
+            return vec![Effect::Sound(Cue::Refused)];
+        }
+        self.entry = None;
+        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None });
+        vec![Effect::Sound(Cue::Picked), Effect::Send(act.command.replace("{text}", &text))]
     }
 
     /// A line the server sent to this player only. True when the window took it.
@@ -444,7 +777,7 @@ impl Open {
     pub fn tick(&mut self, now: f32) -> Vec<Effect> {
         let Some(r) = self.waiting.as_ref() else { return Vec::new() };
         let done = r.last.is_some_and(|l| now - l >= GATHER_SECS - 1e-3);
-        let late = now - r.sent >= TIMEOUT_SECS;
+        let late = now - r.sent >= if r.quiet.is_some() && r.lines.is_empty() { QUIET_SECS } else { TIMEOUT_SECS };
         if !done && !late {
             return Vec::new();
         }
@@ -453,6 +786,12 @@ impl Open {
             return Vec::new();
         }
         if r.lines.is_empty() {
+            if let Some(said) = r.quiet {
+                self.said = Some((said.to_string(), false, now));
+                let mut fx = vec![Effect::Sound(Cue::Picked)];
+                fx.extend(self.refresh(now));
+                return fx;
+            }
             self.said = Some(("The server did not answer.".into(), true, now));
             return vec![Effect::Sound(Cue::Refused)];
         }
@@ -464,9 +803,20 @@ impl Open {
                     Parse::Board(part) => parse_board(&reply, part),
                     Parse::Mine => parse_mine(&reply),
                     Parse::Items | Parse::Carried => parse_items(&reply),
+                    Parse::Prices(side) => parse_prices(&r.lines, side),
+                    Parse::Recipes => parse_recipes(&r.lines),
+                    Parse::Skills => parse_skills(&reply),
+                    Parse::Chars => parse_chars(&reply),
                 };
+                let keep = self.selected_row().and_then(|r| r.key.clone());
                 self.rows = parsed.rows;
                 self.note = parsed.status;
+                if self.tab_spec().parse == Parse::Prices(Trade::Sell) {
+                    self.mark_held();
+                }
+                if let Some(i) = keep.and_then(|k| self.rows.iter().position(|r| r.key.as_deref() == Some(k.as_str()))) {
+                    self.list.selected = Some(i);
+                }
                 self.list.fit(self.rows.len(), super::kit::size::ROWS);
                 if self.list.selected.is_none() && !self.rows.is_empty() {
                     self.list.select(0, self.rows.len(), super::kit::size::ROWS);
@@ -531,6 +881,13 @@ impl Open {
             busy: self.waiting.as_ref().filter(|r| !r.stale).map(|r| ((now - r.sent) / TIMEOUT_SECS).clamp(0.0, 1.0)),
             hover: self.hover,
             at: self.at,
+            field: self.entry.as_ref().map(|(b, text)| {
+                let hint = match tab.acts.get(*b).map(|a| a.does) {
+                    Some(Does::Text(h)) => h,
+                    _ => "",
+                };
+                Field { hint: hint.to_string(), text: text.clone() }
+            }),
         }
     }
 
@@ -557,6 +914,7 @@ impl Open {
                 self.said = None;
                 self.confirm = None;
                 self.quantity = None;
+                self.entry = None;
                 if let Some(r) = self.waiting.as_mut().filter(|r| r.purpose == Purpose::List) {
                     r.stale = true;
                 }
@@ -606,6 +964,17 @@ impl Open {
     }
 
     fn button(&mut self, b: usize, now: f32) -> Vec<Effect> {
+        // A field opens, and the console runs, even while a list is on its way: only
+        // sending to the server waits.
+        match self.tab_spec().acts.get(b).copied() {
+            Some(Act { does: Does::Text(_), .. }) => {
+                self.confirm = None;
+                self.entry = Some((b, String::new()));
+                return vec![Effect::Sound(Cue::Focus)];
+            }
+            Some(a @ Act { does: Does::Console, .. }) => return vec![Effect::Sound(Cue::Picked), Effect::Console(a.command.to_string()), Effect::Close],
+            _ => {}
+        }
         if self.waiting() {
             return vec![Effect::Sound(Cue::Refused)];
         }
@@ -614,7 +983,7 @@ impl Open {
             self.confirm = None;
             return self.refresh(now);
         }
-        let Some(act) = acts.get(b) else { return Vec::new() };
+        let Some(act) = acts.get(b).copied() else { return Vec::new() };
         let key = self.selected_row().and_then(|r| r.key.clone());
         let Some(key) = key.or_else(|| (!act.needs_row).then(String::new)) else {
             return vec![Effect::Sound(Cue::Refused)];
@@ -629,8 +998,8 @@ impl Open {
         }
         self.confirm = None;
         let n = self.quantity.map_or(1, |q| q.value);
-        self.waiting = Some(Request { purpose: Purpose::Action, stale: false, sent: now, lines: Vec::new(), last: None });
-        vec![Effect::Sound(Cue::Picked), Effect::Send(command(act, &key, n))]
+        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None });
+        vec![Effect::Sound(Cue::Picked), Effect::Send(command(&act, &key, n))]
     }
 
     /// The keys: up/down move the selection, Enter does the first button, the wheel scrolls.
@@ -825,8 +1194,14 @@ mod tests {
             for t in s.tabs {
                 assert_eq!(t.list.is_empty(), t.parse == Parse::Carried, "{} {}", s.title, t.name);
                 for a in t.acts {
-                    assert!(a.command.starts_with('/'));
-                    assert_eq!(a.command.contains("{n}"), t.counted && !a.command.ends_with("all"), "{} {}", s.title, a.label);
+                    assert_eq!(a.command.starts_with('/'), a.does != Does::Console, "{} {}", s.title, a.label);
+                    assert_eq!(a.command.contains("{text}"), matches!(a.does, Does::Text(_)), "{} {}", s.title, a.label);
+                    if a.command.contains("{n}") {
+                        assert!(t.counted, "{} {}", s.title, a.label);
+                    }
+                    if t.counted && a.needs_row && a.does == Does::Send {
+                        assert!(a.command.contains("{n}") || a.command.ends_with("all"), "{} {}", s.title, a.label);
+                    }
                 }
             }
         }
@@ -885,5 +1260,129 @@ mod tests {
         assert!(fx.is_empty() || fx.iter().all(|e| matches!(e, Effect::Sound(_))));
         let fx = o.click(Hit::Button(0), 0, false, 1.2);
         assert!(fx.contains(&Effect::Send("/contract fill 4 2".into())), "{fx:?}");
+    }
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_merchant_splits_into_what_it_sells_and_what_it_buys() {
+        let l = lines(&["Goodsprings General Store (till 840 caps): /buy <item> [n] | /sell <item> [n|all]", "Iron Ore: pays 3, sells for 6 (40 in stock)", "Scrap Metal: pays 2", "Stimpak: sells for 75 (0 in stock)"]);
+        let buy = parse_prices(&l, Trade::Buy);
+        assert_eq!(buy.status, "Goodsprings General Store (till 840 caps)");
+        assert_eq!(buy.rows.iter().map(|r| (r.text.as_str(), r.right.as_str(), r.dim)).collect::<Vec<_>>(), [("Iron Ore", "6c  x40", false), ("Stimpak", "75c  x0", true)]);
+        assert_eq!(count_of(&buy.rows[0]), Some(40));
+        let sell = parse_prices(&l, Trade::Sell);
+        assert_eq!(sell.rows.iter().map(|r| (r.text.as_str(), r.right.as_str())).collect::<Vec<_>>(), [("Iron Ore", "3c"), ("Scrap Metal", "2c")]);
+        assert_eq!(parse_prices(&lines(&["No merchant within reach."]), Trade::Buy).status, "No merchant within reach.");
+    }
+
+    #[test]
+    fn selling_counts_what_is_carried_by_name() {
+        let (mut o, _) = Open::new(MenuId::Merchant, 0.0);
+        o.click(Hit::Tab(1), 0, false, 0.1);
+        assert!(o.needs_carried());
+        assert!(o.take_line("Store (till 10 caps): /buy <item> [n] | /sell <item> [n|all]", 0.2));
+        assert!(o.take_line("Iron Ore: pays 3, sells for 6 (40 in stock)", 0.25));
+        assert!(o.take_line("Lead: pays 2", 0.25));
+        o.tick(0.25 + GATHER_SECS);
+        o.set_carried(vec![(0x0A00_0001, 7, "Iron Ore".into())]);
+        assert_eq!(o.rows[0].right, "3c  x7");
+        assert!(o.rows[1].dim, "not carried");
+        assert_eq!(o.quantity, Some(Quantity { value: 1, min: 1, max: 7 }));
+        let fx = o.click(Hit::Button(1), 0, false, 1.0);
+        assert!(fx.contains(&Effect::Send("/sell Iron Ore all".into())));
+    }
+
+    #[test]
+    fn recipes_are_rows_with_what_can_be_made() {
+        let l = lines(&[
+            "Smelter makes (3): /craft <recipe> [n]",
+            "smelt_iron: Iron Ingot | 2 Iron Ore -> 1 Iron Ingot | Smelting 1, 4 s, 3 XP | you can make 5",
+            "smelt_steel: Steel Ingot | 2 Iron Ingot -> 1 Steel Ingot | Smelting 20, 6 s, 9 XP | needs Smelting 20",
+            "smelt_gold: Gold Bar | 3 Gold Nugget -> 1 Gold Bar | Smelting 70, 9 s, 40 XP | master recipe, needs smelting_master",
+        ]);
+        let p = parse_recipes(&l);
+        assert_eq!(p.status, "Smelter: 3 recipes");
+        assert_eq!(p.rows.iter().map(|r| (r.key.as_deref().unwrap(), r.text.as_str(), r.right.as_str(), r.dim)).collect::<Vec<_>>(), [("smelt_iron", "Iron Ingot", "x5", false), ("smelt_steel", "Steel Ingot", "Lv 20", true), ("smelt_gold", "Gold Bar", "Master", true)]);
+        assert!(p.rows[0].tip.contains("2 Iron Ore -> 1 Iron Ingot"));
+        assert_eq!(parse_recipes(&lines(&["No work station within reach."])).status, "No work station within reach.");
+    }
+
+    #[test]
+    fn a_single_craft_answered_only_by_progress_is_done() {
+        let (mut o, fx) = Open::new(MenuId::Craft, 0.0);
+        assert!(fx.contains(&Effect::Send("/recipes".into())));
+        assert!(o.take_line("Smelter makes (1): /craft <recipe> [n]", 0.1));
+        assert!(o.take_line("smelt_iron: Iron Ingot | 2 Iron Ore -> 1 Iron Ingot | Smelting 1, 4 s, 3 XP | you can make 5", 0.1));
+        o.tick(0.1 + GATHER_SECS);
+        let fx = o.click(Hit::Button(0), 0, false, 1.0);
+        assert!(fx.contains(&Effect::Send("/craft smelt_iron 1".into())));
+        assert!(o.tick(1.0 + QUIET_SECS - 0.1).is_empty(), "still waiting for words");
+        let fx = o.tick(1.0 + QUIET_SECS + 0.01);
+        assert!(fx.contains(&Effect::Send("/recipes".into())), "the list again");
+        assert_eq!(o.status(1.0 + QUIET_SECS + 0.02).1, false, "not a refusal");
+        answer(&mut o, "smelt_iron: Iron Ingot | 2 Iron Ore -> 1 Iron Ingot | Smelting 1, 4 s, 3 XP | you can make 4", 3.0);
+        let fx = o.click(Hit::Button(1), 0, false, 5.0);
+        assert!(fx.contains(&Effect::Send("/craft stop".into())), "{fx:?}");
+    }
+
+    #[test]
+    fn professions_show_level_and_rank_and_a_bar_when_the_server_gives_the_level_start() {
+        let p = parse_skills("Mining 12 (Apprentice, 1234 XP, next at 1500) | Smelting 3 (Novice, 200 XP, level at 150, next at 250)");
+        assert_eq!(p.rows.iter().map(|r| (r.text.as_str(), r.right.as_str())).collect::<Vec<_>>(), [("Mining, Apprentice", "Lv 12"), ("Smelting, Novice", "Lv 3")]);
+        assert_eq!(p.rows[0].progress, None);
+        assert_eq!(p.rows[1].progress, Some(0.5));
+        let none = parse_skills("No profession trained yet. Find work: mine the deposits near town.");
+        assert!(none.rows.is_empty() && none.status.starts_with("No profession"));
+    }
+
+    #[test]
+    fn characters_list_the_one_played_and_a_new_one_takes_a_name() {
+        let p = parse_chars("1* Ada Lane (3 h) | 2 Bo Mack (0 h) | 2 of 5 | /char <n> to switch, /newchar First Last");
+        assert_eq!(p.rows.iter().map(|r| (r.key.as_deref().unwrap(), r.text.as_str(), r.right.as_str())).collect::<Vec<_>>(), [("1", "Ada Lane", "Playing"), ("2", "Bo Mack", "3 h".replace('3', "0").as_str())]);
+        assert_eq!(p.status, "2 of 5");
+        let (mut o, fx) = Open::new(MenuId::Chars, 0.0);
+        assert!(fx.contains(&Effect::Send("/chars".into())));
+        answer(&mut o, "1* Ada Lane (3 h) | 2 Bo Mack (0 h) | 2 of 5 | /char <n> to switch, /newchar First Last", 0.1);
+        o.click(Hit::Row(1), 0, false, 0.5);
+        let fx = o.click(Hit::Button(0), 0, false, 0.6);
+        assert!(fx.contains(&Effect::Send("/char 2".into())));
+        answer(&mut o, "You are now Bo Mack.", 0.7);
+        answer(&mut o, "1 Ada Lane (3 h) | 2* Bo Mack (0 h) | 2 of 5", 1.5);
+        assert_eq!(o.rows[1].right, "Playing");
+        assert_eq!(o.list.selected, Some(1), "the selection stays on the same character");
+        // New: a field, typing, Enter.
+        let fx = o.click(Hit::Button(1), 0, false, 2.0);
+        assert_eq!(fx, vec![Effect::Sound(Cue::Focus)]);
+        assert!(o.typing());
+        assert_eq!(o.window(2.0).field.unwrap().hint, "Name (First Last)");
+        o.type_text("Cass {x} Vale");
+        o.backspace();
+        o.type_text("e");
+        assert_eq!(o.entry.as_ref().unwrap().1, "Cass x Vale");
+        let fx = o.submit_entry(2.5);
+        assert!(fx.contains(&Effect::Send("/newchar Cass x Vale".into())));
+        assert!(!o.typing());
+        // Esc in a field puts it away and keeps the window.
+        answer(&mut o, "Cass x Vale is character 3. /char 3 to play them.", 2.6);
+        o.click(Hit::Button(1), 0, false, 4.0);
+        assert_eq!(o.cancel_entry(), vec![Effect::Sound(Cue::Close)]);
+        assert!(!o.typing());
+        // Look: the game's own creator, the window closes.
+        let fx = o.click(Hit::Button(2), 0, false, 5.0);
+        assert_eq!(fx, vec![Effect::Sound(Cue::Picked), Effect::Console("ShowRaceMenu".into()), Effect::Close]);
+    }
+
+    #[test]
+    fn a_field_takes_no_more_than_a_name() {
+        let (mut o, _) = Open::new(MenuId::Chars, 0.0);
+        answer(&mut o, "1* Ada Lane (3 h) | 1 of 5", 0.1);
+        o.click(Hit::Button(1), 0, false, 1.0);
+        o.type_text(&"a".repeat(60));
+        assert_eq!(o.entry.as_ref().unwrap().1.chars().count(), FIELD_MAX);
+        o.entry = Some((1, "   ".into()));
+        assert_eq!(o.submit_entry(1.5), vec![Effect::Sound(Cue::Refused)], "nothing typed");
     }
 }

@@ -150,6 +150,8 @@ pub enum Hit {
     ScrollTrack(u16),
     Less,
     More,
+    /// The field being typed into.
+    Field,
     /// The window's backing anywhere else: the click stays with the window.
     Backing,
 }
@@ -325,6 +327,16 @@ pub struct Window {
     pub hover: Option<Hit>,
     /// Where the window's top left is, interface units; `None` centres it.
     pub at: Option<(f32, f32)>,
+    /// A field being typed into, drawn in the status line's place.
+    pub field: Option<Field>,
+}
+
+/// Words being typed in a window (a new character's name).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Field {
+    /// What to type, shown before the words.
+    pub hint: String,
+    pub text: String,
 }
 
 /// The window's measures, interface units.
@@ -549,7 +561,17 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
 
     // The status line.
     l.pieces.push(Piece::Fill { rect: Rect::new(x + PAD, top - LINE, width - 2.0 * PAD, LINE), ink: Ink::Frame });
-    if !w.status.is_empty() {
+    if let Some(f) = &w.field {
+        let r = Rect::new(x + PAD, top + 1.0, width - 2.0 * PAD, STATUS - 2.0);
+        l.pieces.push(Piece::Fill { rect: r, ink: Ink::Highlight });
+        l.pieces.push(Piece::Frame { rect: r, ink: Ink::Frame, line: LINE / 2.0 });
+        let hint = format!("{}: ", f.hint);
+        let hw = m.width(FaceKind::Small, &hint);
+        l.pieces.push(Piece::Text { text: hint, x: r.x + 6.0, top: r.y + (r.h - m.line(FaceKind::Small)) / 2.0, face: FaceKind::Small, ink: Ink::Dim });
+        let typed = fit_end(m, FaceKind::Entry, &format!("{}_", f.text), r.w - 12.0 - hw);
+        l.pieces.push(Piece::Text { text: typed, x: r.x + 6.0 + hw, top: r.y + (r.h - m.line(FaceKind::Entry)) / 2.0, face: FaceKind::Entry, ink: Ink::Selected });
+        l.hits.push((r, Hit::Field));
+    } else if !w.status.is_empty() {
         let s = fit(m, FaceKind::Small, &w.status, width - 2.0 * PAD);
         l.pieces.push(Piece::Text { text: s, x: x + PAD, top: top + (STATUS - m.line(FaceKind::Small)) / 2.0, face: FaceKind::Small, ink: if w.status_warn { Ink::Warn } else { Ink::Dim } });
     }

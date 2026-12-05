@@ -19,6 +19,12 @@
 //! Right change the quantity (Shift: by ten), Tab the next tab, Enter the first button,
 //! Esc closes. The mouse works everything; the wheel scrolls the list or, over `-` and
 //! `+`, the quantity; the title bar drags the window.
+//! A button that takes words (a new character's name) opens a field in the status line:
+//! typing goes there, Enter sends, Esc closes the field and keeps the window.
+//!
+//! E on a service object opens its window instead of striking it: a merchant (`shop`) the
+//! Merchant, a work station (`st`) its recipes, a job board the Job Board, storage the
+//! Stash (`super::world::Service`).
 //!
 //! Log lines: `rp: ui: ...`.
 //!
@@ -32,6 +38,7 @@ pub mod wheel;
 
 use crate::coop::Coop;
 use bevy::ecs::system::SystemParam;
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -102,6 +109,9 @@ pub struct RpUi {
     /// Real seconds now (as last ticked).
     pub now: f32,
     last_carried: f32,
+    /// Console lines a window asked for (the Characters window's Look opens the game's
+    /// own face and body menu), run on the script frame.
+    pub console: Vec<String>,
 }
 
 impl RpUi {
@@ -149,6 +159,7 @@ impl RpUi {
                 "status": w.status,
                 "warn": w.status_warn,
                 "waiting": o.waiting(),
+                "field": w.field.as_ref().map(|f| serde_json::json!({ "hint": f.hint, "text": f.text })),
                 "empty": w.empty,
             })
         });
@@ -213,7 +224,7 @@ impl Plugin for RpUiPlugin {
             .add_message::<nvf_play::emotes::EmoteAsk>()
             .configure_sets(Update, (RpUiSet::Input, RpUiSet::Chat, RpUiSet::Tick, RpUiSet::Draw).chain().in_set(nvf_play::PlaySet::Ui))
             .add_systems(Update, (wheel_input, window_input).chain().in_set(RpUiSet::Input))
-            .add_systems(Update, (carried, tick, controls).chain().in_set(RpUiSet::Tick))
+            .add_systems(Update, (carried, tick, controls, console_calls).chain().in_set(RpUiSet::Tick))
             .add_systems(Update, draw::draw.in_set(RpUiSet::Draw));
     }
 }
@@ -254,6 +265,10 @@ fn run(ui: &mut RpUi, fx: Vec<Effect>, coop: Option<&Coop>, sounds: &mut Message
             Effect::Sound(c) => {
                 sounds.write(sound(c));
             }
+            Effect::Console(line) => {
+                info!("rp: ui: runs {line:?}");
+                ui.console.push(line);
+            }
         }
     }
 }
@@ -265,10 +280,11 @@ fn action_ring(can_work: bool) -> Wheel<WheelAction> {
     Wheel::new(vec![
         s("Work", can_work, WheelAction::Work),
         s("Emotes", true, WheelAction::Emotes),
-        s("Tools", true, WheelAction::Menu(MenuId::Tools)),
+        s("Professions", true, WheelAction::Menu(MenuId::Skills)),
         s("Certifications", true, WheelAction::Menu(MenuId::Certs)),
         s("Stash", true, WheelAction::Menu(MenuId::Stash)),
         s("Job Board", true, WheelAction::Menu(MenuId::Contracts)),
+        s("Characters", true, WheelAction::Menu(MenuId::Chars)),
         s("Chat", true, WheelAction::Chat),
     ])
 }
@@ -314,6 +330,12 @@ fn wheel_input(ui: ResMut<RpUi>, free: Free, mut io: WheelIo, windows: Query<&Wi
     let can_work = io.target.as_deref().and_then(|t| t.0.as_ref()).is_some_and(|t| matches!(t.action, Action::Work { .. }));
     // An action asked for from outside.
     let mut act = ui.queued_action.take();
+    // E on a service object (`super::world`): its window.
+    if let Some(s) = io.world.as_deref_mut().and_then(|w| w.asked.take()) {
+        if act.is_none() && ui.wheel.is_none() && ui.open.is_none() && free.playing() && free.linked() && !chat_open {
+            act = Some(WheelAction::Menu(service_menu(s)));
+        }
+    }
     if ui.wheel.is_none() {
         if !free.playing() || !free.linked() || chat_open || ui.open.is_some() {
             ui.held = None;
@@ -382,8 +404,15 @@ fn wheel_input(ui: ResMut<RpUi>, free: Free, mut io: WheelIo, windows: Query<&Wi
     match a {
         WheelAction::Work => {
             let key = io.target.as_deref().and_then(|t| t.0.as_ref()).filter(|t| matches!(t.action, Action::Work { .. })).map(|t| t.form_id);
+            let key = key.zip(io.world.as_deref()).and_then(|(r, w)| w.key_of(r));
+            let service = key.zip(io.world.as_deref()).and_then(|(k, w)| w.objs.get(&k)).and_then(super::world::Obj::service);
+            if let Some(s) = service {
+                let fx = ui.open_menu(service_menu(s));
+                run(ui, fx, free.coop(), &mut io.sounds);
+                return;
+            }
             let sent = match (key, io.world.as_deref_mut()) {
-                (Some(r), Some(w)) => w.key_of(r).is_some_and(|k| super::world::send_work(w, free.coop(), k)),
+                (Some(k), Some(w)) => super::world::send_work(w, free.coop(), k),
                 _ => false,
             };
             io.sounds.write(sound(if sent { Cue::Picked } else { Cue::Refused }));
@@ -408,8 +437,20 @@ fn wheel_input(ui: ResMut<RpUi>, free: Free, mut io: WheelIo, windows: Query<&Wi
     }
 }
 
+/// The window a service object opens.
+pub fn service_menu(s: super::world::Service) -> MenuId {
+    use super::world::Service;
+    match s {
+        Service::Merchant => MenuId::Merchant,
+        Service::Station => MenuId::Craft,
+        Service::Board => MenuId::Contracts,
+        Service::Storage => MenuId::Stash,
+    }
+}
+
 #[derive(SystemParam)]
-struct WindowIo<'w> {
+struct WindowIo<'w, 's> {
+    typed: MessageReader<'w, 's, KeyboardInput>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     mouse: Res<'w, ButtonInput<MouseButton>>,
     scroll: Res<'w, AccumulatedMouseScroll>,
@@ -438,9 +479,29 @@ fn window_input(ui: ResMut<RpUi>, free: Free, mut io: WindowIo, windows: Query<&
     }
     let shift = io.keys.pressed(KeyCode::ShiftLeft) || io.keys.pressed(KeyCode::ShiftRight);
     let mut fx = Vec::new();
-    // Keys.
+    let typed: Vec<KeyboardInput> = io.typed.read().filter(|k| k.state.is_pressed()).cloned().collect();
+    // Keys: a field takes them all while it is open (Enter sends, Esc closes the field).
     let k = &io.keys;
-    if k.just_pressed(KeyCode::Escape) {
+    if o.typing() {
+        for t in &typed {
+            match &t.logical_key {
+                Key::Enter => {
+                    fx.extend(o.submit_entry(now));
+                    break;
+                }
+                Key::Escape => {
+                    fx.extend(o.cancel_entry());
+                    break;
+                }
+                Key::Backspace => o.backspace(),
+                _ => {
+                    if let Some(text) = t.text.as_deref() {
+                        o.type_text(text);
+                    }
+                }
+            }
+        }
+    } else if k.just_pressed(KeyCode::Escape) {
         fx.extend([Effect::Sound(Cue::Close), Effect::Close]);
     } else if k.just_pressed(KeyCode::ArrowDown) {
         fx.extend(o.key_move(1));
@@ -521,7 +582,7 @@ fn carried(ui: ResMut<RpUi>, sim: Option<ResMut<nvf_play::sim::SimState>>) {
     let ui = ui.into_inner();
     let now = ui.now;
     let Some(o) = ui.open.as_ref() else { return };
-    if o.tab_spec().parse != menus::Parse::Carried || now - ui.last_carried < CARRIED_EVERY {
+    if !o.needs_carried() || now - ui.last_carried < CARRIED_EVERY {
         return;
     }
     ui.last_carried = now;
@@ -565,6 +626,17 @@ fn controls(mut ui: ResMut<RpUi>, chat: Option<Res<super::chat::RpChat>>, mut fi
     }
 }
 
+/// Console lines the windows asked for, run on the script frame.
+fn console_calls(mut ui: ResMut<RpUi>, script: Option<ResMut<nvf_play::script::ScriptState>>) {
+    if ui.console.is_empty() {
+        return;
+    }
+    let Some(mut st) = script else { return };
+    for line in std::mem::take(&mut ui.console) {
+        st.console.push(nvf_play::console::ConsoleCall { line, selected: None, active_quest: None });
+    }
+}
+
 /// The development channel's `menu`: open, close or work the window as the player would;
 /// what it sends goes next frame.
 pub fn dev_menu(ui: &mut RpUi, args: &serde_json::Value) -> Result<(), String> {
@@ -598,7 +670,24 @@ pub fn dev_menu(ui: &mut RpUi, args: &serde_json::Value) -> Result<(), String> {
             let fx = o.key_move(args.get("by").and_then(serde_json::Value::as_i64).unwrap_or(1));
             ui.queued.extend(fx);
         }
-        other => return Err(format!("no op {other:?}: open, close, click, key")),
+        "type" => {
+            let o = ui.open.as_mut().ok_or("no window open")?;
+            if !o.typing() {
+                return Err("no field open".into());
+            }
+            o.type_text(s("text"));
+        }
+        "enter" => {
+            let o = ui.open.as_mut().ok_or("no window open")?;
+            let fx = o.submit_entry(now);
+            ui.queued.extend(fx);
+        }
+        "esc" => {
+            let o = ui.open.as_mut().ok_or("no window open")?;
+            let fx = o.cancel_entry();
+            ui.queued.extend(fx);
+        }
+        other => return Err(format!("no op {other:?}: open, close, click, key, type, enter, esc")),
     }
     Ok(())
 }
