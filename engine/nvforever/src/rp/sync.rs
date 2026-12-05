@@ -58,6 +58,38 @@ pub struct RpSync {
     pin: Option<(Instant, Option<Stacks>)>,
     /// The run's first inventory has come (the pin is only for the start-up).
     started: bool,
+    /// What the server says the character wore and held (`SPOT` `worn`, `weapon`), put on
+    /// again once its inventory is in.
+    dress: Option<Vec<u32>>,
+    /// The character's look (`SPOT` `look`, `crate::coop::encode_look` bytes), put on once
+    /// the game runs.
+    look: Option<Vec<u8>>,
+    /// The server asked for character creation (`SERVER` `create`): the Characters window
+    /// opens once the game runs.
+    create: bool,
+}
+
+/// Standard base64 (with or without padding), as the server sends a look.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 impl RpSync {
@@ -111,6 +143,7 @@ fn sync(
     mut corner: Option<ResMut<CornerMessages>>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     (mut chat, mut world): (ResMut<super::chat::RpChat>, ResMut<super::world::RpWorld>),
+    mut ui: Option<ResMut<super::ui::RpUi>>,
 ) {
     let Some(mut coop) = coop else { return };
     for (_, item) in rp_view::inbox_take() {
@@ -133,6 +166,10 @@ fn sync(
             // The server's hello: answer with this game's release (`super::release`).
             Some(kind::SERVER) => {
                 let Some((_, text)) = rp::decode_text(&item) else { continue };
+                if serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("create").and_then(|c| c.as_bool())) == Some(true) {
+                    info!("rp: the server asks for character creation");
+                    s.create = true;
+                }
                 if let Some((hello, note)) = super::release::answer(&text, super::release::installed()) {
                     if !coop.rp_send(rp::encode_text(kind::SERVER, &hello)) {
                         warn!("rp: the release hello was not sent (no stream)");
@@ -159,6 +196,13 @@ fn sync(
                 let interior = v.get("interior").and_then(|i| i.as_bool()).unwrap_or(false);
                 let feet: Vec<f32> = v.get("feet").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default();
                 let yaw = v.get("yaw").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32;
+                let worn: Vec<u32> = v.get("worn").and_then(|w| w.as_array()).into_iter().flatten().filter_map(|f| f.as_u64()).map(|f| f as u32).chain(v.get("weapon").and_then(|w| w.as_u64()).map(|w| w as u32)).filter(|f| *f != 0).collect();
+                if !worn.is_empty() {
+                    s.dress = Some(worn);
+                }
+                if let Some(b) = v.get("look").and_then(|l| l.as_str()).and_then(unbase64) {
+                    s.look = Some(b);
+                }
                 if form != 0 && feet.len() == 3 {
                     let (world, interior) = if interior { (None, Some(form)) } else { (Some(form), None) };
                     s.spot = Some(Travel { world, interior, feet: [feet[0], feet[1], feet[2]], heading_deg: yaw.to_degrees(), pitch_deg: None });
@@ -174,6 +218,24 @@ fn sync(
     let (Some(sim), Some(st)) = (sim.as_deref_mut(), script.as_deref_mut()) else { return };
     if st.rt.is_none() {
         return;
+    }
+    if std::mem::take(&mut s.create) {
+        if let Some(ui) = ui.as_deref_mut() {
+            let fx = ui.open_menu(super::ui::menus::MenuId::Chars);
+            ui.queued.extend(fx);
+        }
+    }
+    if let Some(bytes) = s.look.take() {
+        match crate::coop::decode_look(&bytes) {
+            Some((Some(look), _)) => {
+                info!("rp: the character's look put back on (race {:08X})", look.race.0);
+                if let Some(rt) = st.rt.as_mut() {
+                    rt.game.player.look = Some(look);
+                }
+            }
+            Some((None, _)) => {}
+            None => warn!("rp: the server's look could not be read ({} bytes)", bytes.len()),
+        }
     }
     if let Some(t) = s.spot.take() {
         let here = loc.as_deref().map(|l| (l.interior, l.world));
@@ -221,6 +283,14 @@ fn sync(
     // Nothing reported until the server's inventory came and was applied: a fresh
     // client's own starting items are not the character's.
     if s.applied.is_none() || !st.console.is_empty() {
+        return;
+    }
+    // The character's clothes and weapon, once its inventory is in.
+    if let Some(forms) = s.dress.take() {
+        info!("rp: putting back on {} worn and held form(s)", forms.len());
+        for f in forms {
+            st.console.push(ConsoleCall { line: format!("player.equipitem {f:08X} 1"), selected: None, active_quest: None });
+        }
         return;
     }
     let now = Instant::now();

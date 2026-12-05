@@ -1591,6 +1591,9 @@ fn sync_sneak_heights(p: &mut PhysState, intent: &mut MoveIntent, control: Optio
 
 /// Fixed steps of the character for the frame's time; the camera's feet between the last
 /// two.
+/// `step`'s optional resources: the tweaks, the player control switches, [`crate::pause::SharedWorld`].
+type StepExtras<'w> = (Option<Res<'w, crate::tweaks::TweakSettings>>, Option<ResMut<'w, PlayerControl>>, Option<Res<'w, crate::pause::SharedWorld>>);
+
 #[allow(clippy::too_many_arguments)]
 fn step(
     mut stroke_time: Local<f32>,
@@ -1607,7 +1610,7 @@ fn step(
     (mut seat, mut landed): (ResMut<crate::furniture::PlayerSeat>, MessageWriter<crate::rumble::Landed>),
     (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
-    (tweaks, mut control, shared): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<PlayerControl>>, Option<Res<crate::pause::SharedWorld>>),
+    (tweaks, mut control, shared): StepExtras,
 ) {
     let shared = shared.is_some_and(|s| s.0);
     if !steps_under(*state.get(), shared) {
