@@ -13,6 +13,8 @@
 //!   before its first report, so the server adopts the inventory whole).
 //! - **Notices** from the server are shown in the top-left message area; notices and chat
 //!   lines go on to the chat box (`super::chat`), world objects to `super::world`.
+//! - **Release.** The server's hello is answered with this game's release
+//!   (`super::release`), which the server checks.
 //! - **The character's spot.** On joining, the server says where the character last stood;
 //!   once the world is playable the player travels there (behind a loading screen).
 
@@ -73,6 +75,11 @@ impl Plugin for RpSyncPlugin {
 }
 
 /// The player's own inventory, by form, sorted: only what a player owns (counts above 0).
+/// The player's inventory as (form, count) stacks (the RP windows' carried tabs too).
+pub(crate) fn player_stacks(sim: &mut SimState) -> Option<Stacks> {
+    native(sim)
+}
+
 fn native(sim: &mut SimState) -> Option<Stacks> {
     let inv = sim.world.inventory_mut(FormId::PLAYER_REF).ok()?;
     let mut m: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
@@ -123,6 +130,18 @@ fn sync(
                 chat.inbox.push(item);
             }
             Some(kind::CHAT) => chat.inbox.push(item),
+            // The server's hello: answer with this game's release (`super::release`).
+            Some(kind::SERVER) => {
+                let Some((_, text)) = rp::decode_text(&item) else { continue };
+                if let Some((hello, note)) = super::release::answer(&text, super::release::installed()) {
+                    if !coop.rp_send(rp::encode_text(kind::SERVER, &hello)) {
+                        warn!("rp: the release hello was not sent (no stream)");
+                    }
+                    if let (Some(n), Some(c)) = (note, corner.as_deref_mut()) {
+                        c.push(Note::from(n));
+                    }
+                }
+            }
             Some(kind::ROSTER) => {
                 let Some(v) = rp::decode_text(&item).and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
                 let me = coop.rp_view().id;

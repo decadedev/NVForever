@@ -1,0 +1,23 @@
+[package]
+name = "nvf-voip"
+description = "Players' voices: microphone, Opus frames, jitter buffers and the mixed streams the game plays (FALLOUT RP's proximity voice and voice radio)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Nothing of Bevy or the game: the game feeds frames in and plays the streams
+# (nvforever's coop/voice.rs); the server picks who hears whom.
+[dependencies]
+# Opus (RFC 6716) in pure Rust, encoder and decoder, no C and no build script: builds the
+# same on Windows and Linux. BSD-3-Clause (a port of libopus, Xiph.Org's BSD-3-Clause
+# reference; its ATTRIBUTION.md).
+opus-pure = "=0.2.6"
+log = "0.4"
+# The microphone (`mic`): the version rodio's output already builds (no second copy).
+# Apache-2.0.
+cpal = { version = "0.17.3", optional = true }
+
+[features]
+default = ["mic"]
+mic = ["dep:cpal"]

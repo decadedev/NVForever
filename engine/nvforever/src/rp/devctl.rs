@@ -15,7 +15,13 @@
 //! down there: the height to stand an object on), `nearby {radius, limit}` (drawn
 //! references around the player, nearest first), `target` (the prompt under the
 //! crosshair); FALLOUT RP: `objects` (the server's world objects and their references
-//! here), `chat {line}` (as if typed), `chatlog`, `work {key}` (one strike, as E would).
+//! here), `chat {line}` (as if typed), `chatlog`, `work {key}` (one strike, as E would);
+//! the RP windows and wheel (`super::ui`): `ui` (the open window's title, tabs, rows,
+//! buttons, quantity and status line, and the wheel's slices), `menu {op}` with `op`
+//! `open {id}` (`tools`, `certs`, `stash`, `contracts`), `close`, `click {hit, i}` (`hit`
+//! one of `row`, `tab`, `button`, `less`, `more`, `close`, `refresh`), `key {by}` (the
+//! selection moved as by the arrows); `wheel {action}` (`work`, `emotes`, `tools`,
+//! `certs`, `stash`, `contracts`, `chat`, `emote:<catalogue index>`), as if picked.
 
 use crate::coop::rp_view::{place_text, LinkView};
 use crate::coop::Coop;
@@ -107,6 +113,7 @@ struct Inspect<'w, 's> {
     target: Option<Res<'w, nvf_play::activate::Target>>,
     world: Option<ResMut<'w, super::world::RpWorld>>,
     chat: Option<Res<'w, super::chat::RpChat>>,
+    ui: Option<ResMut<'w, super::ui::RpUi>>,
     index: Option<Res<'w, SearchIndex>>,
     visuals: Query<'w, 's, (&'static nvf_play::RefVisual, &'static GlobalTransform)>,
 }
@@ -151,7 +158,7 @@ fn serve(
     mut exit: MessageWriter<AppExit>,
     inspect: Inspect,
 ) {
-    let Inspect { mut phys, sim, target, mut world, chat, index, visuals } = inspect;
+    let Inspect { mut phys, sim, target, mut world, chat, mut ui, index, visuals } = inspect;
     let dt = time.delta_secs();
     if dt > 0.0 {
         ch.fps = if ch.fps == 0.0 { 1.0 / dt } else { ch.fps * 0.95 + 0.05 / dt };
@@ -308,11 +315,36 @@ fn serve(
             json!({ "id": id, "ok": super::chat::send(coop.as_deref(), line) })
         }
         "chatlog" => json!({ "id": id, "ok": true, "open": chat.as_deref().is_some_and(|c| c.open), "lines": chat.as_deref().map(|c| c.lines().map(str::to_string).collect::<Vec<_>>()).unwrap_or_default() }),
+        "voice" => {
+            // Voice chat as this game has it: whether a microphone is open, whether this
+            // player is talking (and on the radio), and who it hears now.
+            let v = crate::coop::voice::state();
+            json!({ "id": id, "ok": true, "on": v.on, "mic": v.mic, "talking": v.talking.is_some(), "radio": v.talking == Some(true),
+                "speaking": v.speaking.iter().map(|(p, radio)| json!({ "id": p, "radio": radio })).collect::<Vec<_>>() })
+        }
         "work" => {
             let key = args.get("key").and_then(Value::as_u64).unwrap_or(0) as u32;
             let ok = world.as_deref_mut().is_some_and(|w| super::world::send_work(w, coop.as_deref(), key));
             json!({ "id": id, "ok": ok })
         }
+        "ui" => match ui.as_deref() {
+            Some(ui) => json!({ "id": id, "ok": true, "ui": ui.report() }),
+            None => json!({ "id": id, "ok": false, "error": "no RP interface" }),
+        },
+        "menu" => match ui.as_deref_mut() {
+            Some(ui) => match super::ui::dev_menu(ui, &args) {
+                Ok(()) => json!({ "id": id, "ok": true }),
+                Err(e) => json!({ "id": id, "ok": false, "error": e }),
+            },
+            None => json!({ "id": id, "ok": false, "error": "no RP interface" }),
+        },
+        "wheel" => match ui.as_deref_mut() {
+            Some(ui) => match super::ui::dev_wheel(ui, &args) {
+                Ok(()) => json!({ "id": id, "ok": true }),
+                Err(e) => json!({ "id": id, "ok": false, "error": e }),
+            },
+            None => json!({ "id": id, "ok": false, "error": "no RP interface" }),
+        },
         "quit" => {
             write_atomic(&out, &json!({ "id": id, "ok": true }));
             exit.write(AppExit::Success);

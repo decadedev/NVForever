@@ -57,6 +57,40 @@ pub struct Obj {
     pub state: u8,
     pub scale: f32,
     pub rubble: Option<u32>,
+    /// A work station's kind (`st`): E opens its recipes.
+    pub station: Option<String>,
+    /// A merchant's id (`shop`): E opens its prices.
+    pub shop: Option<String>,
+    /// A job board (`bd`, or the verb "Read"): E opens the board.
+    pub board: bool,
+    /// Player storage (`box`, or the verb "Open"): E opens the stash.
+    pub storage: bool,
+}
+
+/// What a service object opens instead of being struck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    Merchant,
+    Station,
+    Board,
+    Storage,
+}
+
+impl Obj {
+    /// The window this object opens on E, if it is a service and not something to strike.
+    pub fn service(&self) -> Option<Service> {
+        if self.shop.is_some() {
+            Some(Service::Merchant)
+        } else if self.station.is_some() {
+            Some(Service::Station)
+        } else if self.board {
+            Some(Service::Board)
+        } else if self.storage {
+            Some(Service::Storage)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -75,6 +109,8 @@ pub struct RpWorld {
     progress: Option<(String, Instant)>,
     last_strike: Option<Instant>,
     pub strikes_sent: u32,
+    /// E on a service object: the window it asks for (taken by `super::ui`).
+    pub asked: Option<Service>,
 }
 
 impl RpWorld {
@@ -116,6 +152,10 @@ fn parse_obj(v: &Value) -> Option<Obj> {
         state: u("s").unwrap_or(0) as u8,
         scale: v.get("sc").and_then(Value::as_f64).map_or(1.0, |s| s as f32),
         rubble: u("rb"),
+        station: v.get("st").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+        shop: v.get("shop").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+        board: v.get("bd").and_then(Value::as_bool).unwrap_or(false) || v.get("v").and_then(Value::as_str) == Some("Read"),
+        storage: v.get("box").and_then(Value::as_bool).unwrap_or(false) || v.get("v").and_then(Value::as_str) == Some("Open"),
     })
 }
 
@@ -335,13 +375,19 @@ fn target(w: Res<RpWorld>, player: Option<Res<Player>>, control: Res<nvf_play::c
     }
 }
 
-/// E on an object with work: one strike, sent to the server.
+/// E on an object with work: one strike, sent to the server; on a service (a merchant, a
+/// work station, a job board, storage) its window instead.
 fn work(mut w: ResMut<RpWorld>, found: Res<Target>, input: ControlInput, coop: Option<Res<Coop>>) {
     let Some(t) = found.0.as_ref().filter(|t| matches!(t.action, Action::Work { .. })) else { return };
     if !input.just_pressed(Control::Activate) {
         return;
     }
     let Some(key) = w.key_of(t.form_id) else { return };
+    if let Some(s) = w.objs.get(&key).and_then(Obj::service) {
+        info!("rp: E on {key}: opens {s:?}");
+        w.asked = Some(s);
+        return;
+    }
     if w.last_strike.is_some_and(|s| s.elapsed() < STRIKE_GAP) {
         return;
     }
@@ -351,13 +397,14 @@ fn work(mut w: ResMut<RpWorld>, found: Res<Target>, input: ControlInput, coop: O
 /// A melee blow on the world near an object with work: a strike with that weapon.
 fn blows(mut w: ResMut<RpWorld>, mut struck: MessageReader<nvf_play::combat::WorldStruck>, coop: Option<Res<Coop>>) {
     for b in struck.read() {
-        let by_ref = b.reference.and_then(|r| w.key_of(r));
+        // A blow on a counter or a bench is not work: services open by E only.
+        let by_ref = b.reference.and_then(|r| w.key_of(r)).filter(|k| w.objs.get(k).is_none_or(|o| o.service().is_none()));
         let near = || {
             w.placed
                 .iter()
                 .filter(|(_, r)| **r != 0)
                 .filter_map(|(k, _)| w.objs.get(k))
-                .filter(|o| o.verb.is_some() && o.state == 0)
+                .filter(|o| o.verb.is_some() && o.state == 0 && o.service().is_none())
                 .map(|o| {
                     let d = [o.pos[0] - b.point[0], o.pos[1] - b.point[1], o.pos[2] + LIFT * o.scale - b.point[2]];
                     ((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(), o.key, o.scale)
@@ -439,5 +486,17 @@ mod tests {
         assert_eq!(ray_near([0.0; 3], [1.0, 0.0, 0.0], [100.0, 20.0, 0.0], 70.0, 230.0), Some(100.0));
         assert_eq!(ray_near([0.0; 3], [1.0, 0.0, 0.0], [100.0, 90.0, 0.0], 70.0, 230.0), None);
         assert_eq!(ray_near([0.0; 3], [1.0, 0.0, 0.0], [-100.0, 0.0, 0.0], 70.0, 230.0), None);
+        assert_eq!(o.service(), None);
+    }
+
+    #[test]
+    fn services_open_their_window_instead_of_being_struck() {
+        let obj = |j: &str| parse_obj(&serde_json::from_str::<Value>(j).unwrap()).unwrap();
+        assert_eq!(obj(r#"{"k":1,"b":1,"p":[0,0,0],"n":"Trudy","v":"Trade","shop":"prospector"}"#).service(), Some(Service::Merchant));
+        assert_eq!(obj(r#"{"k":2,"b":1,"p":[0,0,0],"n":"Forge","v":"Use","st":"forge"}"#).service(), Some(Service::Station));
+        assert_eq!(obj(r#"{"k":3,"b":1,"p":[0,0,0],"n":"Job Board","v":"Read"}"#).service(), Some(Service::Board));
+        assert_eq!(obj(r#"{"k":4,"b":1,"p":[0,0,0],"n":"Footlocker","v":"Open"}"#).service(), Some(Service::Storage));
+        assert_eq!(obj(r#"{"k":5,"b":1,"p":[0,0,0],"n":"Crate","v":"Use","box":true}"#).service(), Some(Service::Storage));
+        assert_eq!(obj(r#"{"k":6,"b":1,"p":[0,0,0],"n":"Board","v":"Check","bd":true}"#).service(), Some(Service::Board));
     }
 }
