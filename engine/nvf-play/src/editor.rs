@@ -638,7 +638,7 @@ fn save_plugin(
     if edits.is_empty() && news.is_empty() {
         return Err("nothing to save: move, delete or place something first".into());
     }
-    let w = write_plugin(d.lo, d.schema, &NewPlugin { name: name.clone(), author: None, description: Some("Made in NVForever's editor mode".into()) }, &edits, &news)?;
+    let w = write_plugin(d.lo, d.schema, &NewPlugin { name: name.clone(), author: None, description: Some("Made in NVForever's editor mode".into()), records: Vec::new() }, &edits, &news)?;
     fnv_install::guard_write(&path, None).map_err(|e| e.to_string())?;
     let dir = path.parent().ok_or("no folder for the plugin")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

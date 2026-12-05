@@ -57,7 +57,7 @@ fn write_base(p: Prim, n: i128, out: &mut Vec<u8>) -> Result<(), String> {
     }
 }
 
-fn write_prim(p: Prim, v: &Value, out: &mut Vec<u8>, map: &mut dyn FnMut(u32) -> u32) -> Result<(), String> {
+fn write_prim(p: Prim, v: &Value, out: &mut Vec<u8>, map: &mut dyn FnMut(u32) -> u32, name: &mut dyn FnMut(&str) -> Option<u32>) -> Result<(), String> {
     let s = || v.as_str().ok_or_else(|| format!("expected a string, got {v}"));
     match p {
         Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 => write_int(p, int_of(v)?, out),
@@ -73,6 +73,12 @@ fn write_prim(p: Prim, v: &Value, out: &mut Vec<u8>, map: &mut dyn FnMut(u32) ->
         }
         Prim::FormId => {
             let t = s()?;
+            // `@Name`: a record named in the same input (`crate::edit` base records).
+            if let Some(n) = t.strip_prefix('@') {
+                let id = name(n).ok_or_else(|| format!("no record named {n:?} in this input"))?;
+                out.extend(map(id).to_le_bytes());
+                return Ok(());
+            }
             let h = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
             let id = u32::from_str_radix(h, 16).map_err(|_| format!("not a FormID: {t:?}"))?;
             out.extend(map(id).to_le_bytes());
@@ -121,8 +127,14 @@ pub fn encode_type(t: &TypeDef, v: &Value, schema: &Schema, out: &mut Vec<u8>) -
 /// [`encode_type`], writing every FormID field through `map` (a record copied into
 /// another plugin has its FormIDs' master indexes rewritten, `crate::edit`).
 pub fn encode_type_mapped(t: &TypeDef, v: &Value, schema: &Schema, out: &mut Vec<u8>, map: &mut dyn FnMut(u32) -> u32) -> Result<(), String> {
+    encode_type_named(t, v, schema, out, map, &mut |_| None)
+}
+
+/// [`encode_type_mapped`], where a FormID may also be written `"@Name"`: `name` gives the
+/// FormID of the record of that name (before `map`), or `None` to refuse it.
+pub fn encode_type_named(t: &TypeDef, v: &Value, schema: &Schema, out: &mut Vec<u8>, map: &mut dyn FnMut(u32) -> u32, name: &mut dyn FnMut(&str) -> Option<u32>) -> Result<(), String> {
     match schema.resolve(t) {
-        TypeDef::Prim(p) => write_prim(*p, v, out, map),
+        TypeDef::Prim(p) => write_prim(*p, v, out, map, name),
         TypeDef::Named(_) => Err("unresolved type".into()),
         TypeDef::Union(variants) => {
             // Decoding chose by the bytes left: the first variant whose size matched,
@@ -130,13 +142,13 @@ pub fn encode_type_mapped(t: &TypeDef, v: &Value, schema: &Schema, out: &mut Vec
             // and keeps the first that comes out at its own size, else the fallback.
             for (size, vt) in variants.iter().filter(|(n, _)| n.is_some()) {
                 let mut tmp = Vec::new();
-                if encode_type_mapped(vt, v, schema, &mut tmp, map).is_ok() && Some(tmp.len()) == *size {
+                if encode_type_named(vt, v, schema, &mut tmp, map, name).is_ok() && Some(tmp.len()) == *size {
                     out.extend(tmp);
                     return Ok(());
                 }
             }
             let (_, vt) = variants.iter().find(|(n, _)| n.is_none()).ok_or("no union variant fits the value")?;
-            encode_type_mapped(vt, v, schema, out, map)
+            encode_type_named(vt, v, schema, out, map, name)
         }
         TypeDef::Struct(fields) => {
             let obj = v.as_object().ok_or_else(|| format!("expected an object, got {v}"))?;
@@ -147,7 +159,7 @@ pub fn encode_type_mapped(t: &TypeDef, v: &Value, schema: &Schema, out: &mut Vec
                         if let Some(gap) = ended {
                             return Err(format!("{}: present after the absent optional field {gap}", f.name));
                         }
-                        encode_type_mapped(&f.ty, fv, schema, out, map).map_err(|e| format!("{}: {e}", f.name))?;
+                        encode_type_named(&f.ty, fv, schema, out, map, name).map_err(|e| format!("{}: {e}", f.name))?;
                     }
                     None if f.optional => ended = ended.or(Some(f.name.as_str())),
                     None => return Err(format!("{}: missing", f.name)),
@@ -166,7 +178,7 @@ pub fn encode_type_mapped(t: &TypeDef, v: &Value, schema: &Schema, out: &mut Vec
                 }
             }
             for (i, it) in items.iter().enumerate() {
-                encode_type_mapped(elem, it, schema, out, map).map_err(|e| format!("[{i}]: {e}"))?;
+                encode_type_named(elem, it, schema, out, map, name).map_err(|e| format!("[{i}]: {e}"))?;
             }
             Ok(())
         }

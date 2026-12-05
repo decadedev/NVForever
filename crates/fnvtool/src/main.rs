@@ -1053,6 +1053,21 @@ pub enum EsmCmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Write a plugin of base records (new ones, templates, overrides) and new references
+    /// from a `fnv.records/1` JSON file (docs/design/plugin-records.md), after `plugins`
+    /// (the load order it is written against, masters first). `out` must be outside the
+    /// folders the plugins are read from; its file name is the plugin's name.
+    WriteRecords {
+        #[arg(required = true, num_args = 1..)]
+        plugins: Vec<PathBuf>,
+        #[arg(long)]
+        schema: PathBuf,
+        /// The records file.
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Decode every subrecord with the schema, encode it back and compare the bytes
     /// (the editor's encoder, fnv_esm::encode); one report over all the plugins.
     EncodeCheck {

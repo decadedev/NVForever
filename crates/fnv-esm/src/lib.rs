@@ -9,6 +9,7 @@
 //! - [`survey`]: observational statistics used to write and check schemas
 //! - [`inventory`]: per-plugin record inventory (the Layer 1 parity scenario)
 
+pub mod base_records;
 pub mod decode;
 pub mod edit;
 pub mod encode;
