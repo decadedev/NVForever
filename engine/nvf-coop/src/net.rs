@@ -65,6 +65,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
+use crate::interest::{bit, Interest, Players, Tier};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
 use crate::seam::{Admission, Admit, Transport};
 
@@ -84,10 +85,18 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
 /// [`flag::LIGHT`] is set).
 /// 150: the explosion item (`repl::Blast`, item kind 0x13, both ways).
+/// 151: up to [`MAX_PEERS`] guests (a dedicated server's), the host's paged
+/// [`Msg::Names`], and [`Msg::Away`] (kind 41) for a player who left a guest's view
+/// ([`crate::interest`]).
 /// A game joins only a host of exactly its own version, so a build with the item and one
 /// without it never meet.
-pub const VERSION: u8 = 150;
+pub const VERSION: u8 = 151;
+/// The guests a co-op host takes unless told otherwise ([`Session::set_capacity`]).
 pub const MAX_GUESTS: usize = 5;
+/// The most guests any host takes (a dedicated server's, [`Session::set_capacity`]), and
+/// so the highest player id on the wire: the protocol's bound on players, its lists and
+/// its byte counts [design: FALLOUT RP's first target of 64 players].
+pub const MAX_PEERS: usize = 64;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).
 pub const LOST_AFTER: Duration = Duration::from_secs(4);
@@ -120,13 +129,16 @@ pub const BYE_COPIES: usize = COPIES;
 const BYE_GAP: Duration = Duration::from_millis(15);
 /// Addresses whose bytes are counted ([`Session::traffic`]), at most: past it, those not
 /// of a current peer are forgotten [design: the peers and a few the guest still tries].
-pub const TRAFFIC_ADDRS: usize = MAX_GUESTS + 4;
+pub const TRAFFIC_ADDRS: usize = MAX_PEERS + 4;
 /// Events waiting for the game, at most [design: a game takes them every frame; a stalled
 /// one still has room for a long load]. A state or a look replaces the same player's one
 /// still waiting; past the bound other events are dropped (and counted), and reliable
 /// frames are not taken (nor acknowledged) until the game takes its events, so the
 /// sender keeps them.
 pub const EVENTS_MAX: usize = 4096;
+/// How often the host judges again which players each guest hears at the full rate in a
+/// crowd ([`crate::interest::Interest::crowd`]) [design: players walk a few metres in it].
+pub const CROWD_EVERY: Duration = Duration::from_millis(500);
 
 /// Where a player is: an interior cell, or a worldspace (exterior), by FormID in the
 /// game's load order. Both games must run the same load order for the IDs to agree.
@@ -623,6 +635,9 @@ pub enum Msg {
     /// packets of one round share `seq`. `ms`: the host's clock when the round went (its
     /// session's milliseconds), so a guest can tell how late each round is.
     Actors { seq: u32, ms: u32, poses: Vec<ActorPose> },
+    /// Player `id` left this guest's view ([`crate::interest`]): its puppet goes until its
+    /// state comes again (host to guest).
+    Away { id: u8 },
 }
 
 impl Msg {
@@ -651,6 +666,7 @@ impl Msg {
             Msg::Door { .. } => Kind::Door,
             Msg::Revive { .. } => Kind::Revive,
             Msg::Actors { .. } => Kind::Actors,
+            Msg::Away { .. } => Kind::Away,
         }
     }
 }
@@ -724,6 +740,10 @@ pub enum Event {
     /// Some of the host's moving actors (guests only), with the host's clock when they
     /// went (milliseconds) and this game's when they came.
     Actors { ms: u32, here_ms: u32, poses: Vec<ActorPose> },
+    /// Player `id` left this guest's view ([`Msg::Away`]; guests only): take its puppet
+    /// away, but it is still in the game (its name stays known), and it comes back with a
+    /// [`Event::Joined`] when its state comes again.
+    Away(u8),
 }
 
 impl Event {
@@ -731,7 +751,7 @@ impl Event {
     /// waiting state is replaced past them, [`Session::push_event`]).
     fn about(&self) -> Option<u8> {
         match self {
-            Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
+            Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) | Event::Away(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
             Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } => None,
@@ -774,11 +794,18 @@ struct Peer {
     hits: VecDeque<u16>,
     /// A guest's unlocks, doors and revives lately (host only).
     copies: Copies,
+    /// The host's: this guest's newest state, where it is for [`crate::interest`].
+    last_state: Option<PlayerState>,
+    /// The host's: the players this guest has in view now ([`crate::interest`]).
+    sees: Players,
+    /// The host's: the players this guest hears at the full rate in a crowd
+    /// ([`Interest::close`], judged every [`CROWD_EVERY`]).
+    close: Players,
 }
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
+        Self { id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: 0, close: crate::interest::ALL }
     }
 
     /// Keep `look`; whether it is new.
@@ -893,6 +920,12 @@ pub struct Session {
     world: WorldWire,
     /// When this session began (the clock of [`Msg::Actors`]).
     started: Instant,
+    /// The host's: how many guests it takes, at most [`MAX_PEERS`].
+    capacity: usize,
+    /// The host's: which players each guest hears ([`crate::interest`]); None: all.
+    interest: Option<Interest>,
+    /// When each guest's crowd was last judged.
+    last_crowd: Option<Instant>,
 }
 
 impl Session {
@@ -945,7 +978,31 @@ impl Session {
             guard: Guard::default(),
             world: WorldWire { hit_seq: new_token() as u16, ..WorldWire::default() },
             started: Instant::now(),
+            capacity: MAX_GUESTS,
+            interest: None,
+            last_crowd: None,
         }
+    }
+
+    /// The host takes up to `guests` guests ([`MAX_GUESTS`] until told; at most
+    /// [`MAX_PEERS`], at least 1). Guests already in keep their places.
+    pub fn set_capacity(&mut self, guests: usize) {
+        self.capacity = guests.clamp(1, MAX_PEERS);
+    }
+
+    /// How many guests the host takes.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Pass each guest only the players near it ([`crate::interest`]), or with None every
+    /// player (a co-op lobby's way). Each guest's view is judged again with the next state.
+    pub fn set_interest(&mut self, interest: Option<Interest>) {
+        self.interest = interest.map(Interest::sane);
+        for p in &mut self.peers {
+            p.sees = 0;
+        }
+        self.last_names = None;
     }
 
     /// A guest's host is now at `to` (the host's game came back on another port): Hello
@@ -1288,23 +1345,29 @@ impl Session {
         }
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
         if let (true, Some(id)) = (due, self.id()) {
-            let msg = match self.state {
+            match self.state {
+                Some(state) if self.is_host() => {
+                    self.seq = self.seq.wrapping_add(1);
+                    self.relay_state(0, self.seq, state);
+                }
                 Some(state) => {
                     self.seq = self.seq.wrapping_add(1);
-                    Msg::State { id, seq: self.seq, state }
+                    self.to_all(&Msg::State { id, seq: self.seq, state });
                 }
-                None => Msg::Ping,
-            };
-            self.to_all(&msg);
+                None => self.to_all(&Msg::Ping),
+            }
             self.last_send = Some(now);
         }
         if self.is_host() && !self.peers.is_empty() && self.last_names.is_none_or(|t| now.saturating_duration_since(t) >= NAMES_EVERY) {
-            let names = std::iter::once((0, self.own_name.clone())).chain(self.peers.iter().map(|p| (p.id, p.name.clone()))).collect();
-            self.to_all(&Msg::Names { names });
+            self.send_names();
             self.last_names = Some(now);
         }
         if self.is_host() && !self.peers.is_empty() {
             self.send_world(now);
+        }
+        if self.is_host() && self.last_crowd.is_none_or(|t| now.saturating_duration_since(t) >= CROWD_EVERY) {
+            self.judge_crowds();
+            self.last_crowd = Some(now);
         }
         // The reliable streams: what is due, and acknowledgements.
         if self.is_host() {
@@ -1327,7 +1390,14 @@ impl Session {
         }
         let look_due = self.last_look.is_none_or(|t| now.saturating_duration_since(t) >= LOOK_EVERY);
         if let (true, Some(look), Some(id)) = (look_due, self.look.clone(), self.id()) {
-            self.to_all(&Msg::Look { id, look });
+            let msg = Msg::Look { id, look };
+            if self.is_host() {
+                for addr in self.viewers_of(0) {
+                    self.sock_send(&msg, addr);
+                }
+            } else {
+                self.to_all(&msg);
+            }
             self.last_look = Some(now);
         }
     }
@@ -1379,6 +1449,99 @@ impl Session {
         }
         for msg in out {
             self.to_all(&msg);
+        }
+    }
+
+    /// The host passes player `id`'s state on: to every other guest, or with interest
+    /// ([`crate::interest`]) to those who hear it now, telling each who gains it its look
+    /// and name first and each who loses it that it is away.
+    fn relay_state(&mut self, id: u8, seq: u32, state: PlayerState) {
+        let Some(rule) = self.interest else {
+            let relay = Msg::State { id, seq, state };
+            for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
+                self.sock_send(&relay, addr);
+            }
+            return;
+        };
+        let (look, name) = match id {
+            0 => (self.look.clone(), self.own_name.clone()),
+            _ => self.peers.iter().find(|p| p.id == id).map_or((None, String::new()), |p| (p.look.clone(), p.name.clone())),
+        };
+        let mut gained = Vec::new();
+        let mut keep = Vec::new();
+        let mut lost = Vec::new();
+        for o in self.peers.iter_mut().filter(|o| o.id != id) {
+            let Some(addr) = o.addr else { continue };
+            let held = o.sees & bit(id) != 0;
+            match rule.tier(o.last_state.as_ref(), &state, held) {
+                Tier::Out if held => {
+                    o.sees &= !bit(id);
+                    lost.push(addr);
+                }
+                Tier::Out => {}
+                _ if !held => {
+                    o.sees |= bit(id);
+                    gained.push(addr);
+                }
+                // In a crowd, a near player not among the nearest comes as a far one.
+                Tier::Near if o.close & bit(id) == 0 => {
+                    if rule.sends(Tier::Far, seq) {
+                        keep.push(addr);
+                    }
+                }
+                tier if rule.sends(tier, seq) => keep.push(addr),
+                _ => {}
+            }
+        }
+        let relay = Msg::State { id, seq, state };
+        for addr in gained {
+            if let Some(look) = &look {
+                self.sock_send(&Msg::Look { id, look: look.clone() }, addr);
+            }
+            if !name.is_empty() {
+                self.sock_send(&Msg::Names { names: vec![(id, name.clone())] }, addr);
+            }
+            self.sock_send(&relay, addr);
+        }
+        for addr in keep {
+            self.sock_send(&relay, addr);
+        }
+        for addr in lost {
+            for _ in 0..COPIES {
+                self.sock_send(&Msg::Away { id }, addr);
+            }
+        }
+    }
+
+    /// Judge again which players each guest hears at the full rate ([`Interest::close`]).
+    fn judge_crowds(&mut self) {
+        let Some(rule) = self.interest else { return };
+        let spots: Vec<(u8, PlayerState)> = self.state.map(|s| (0, s)).into_iter().chain(self.peers.iter().filter_map(|p| p.last_state.map(|s| (p.id, s)))).collect();
+        for p in &mut self.peers {
+            p.close = match p.last_state {
+                Some(me) => rule.close(&me, spots.iter().filter(|(id, _)| *id != p.id).map(|(id, s)| (*id, s))),
+                None => crate::interest::ALL,
+            };
+        }
+    }
+
+    /// The guests who hear player `id` now: every other guest, or with interest those who
+    /// have it in view.
+    fn viewers_of(&self, id: u8) -> Vec<SocketAddr> {
+        let all = self.interest.is_none();
+        self.peers.iter().filter(|o| o.id != id && (all || o.sees & bit(id) != 0)).filter_map(|o| o.addr).collect()
+    }
+
+    /// The host sends every player's name, in pages that fit a packet: to every guest, or
+    /// with interest to each guest the names of the players it has in view (and the host's).
+    fn send_names(&self) {
+        let everyone: Vec<(u8, String)> = std::iter::once((0, self.own_name.clone())).chain(self.peers.iter().map(|p| (p.id, p.name.clone()))).collect();
+        for o in &self.peers {
+            let Some(addr) = o.addr else { continue };
+            let names = everyone.iter().filter(|(id, _)| self.interest.is_none() || *id == 0 || o.sees & bit(*id) != 0).cloned();
+            for page in names_pages(names) {
+                self.sock_send(&Msg::Names { names: page }, addr);
+            }
         }
     }
 
@@ -1526,6 +1689,9 @@ impl Session {
                     // A game started again counts its states from the start.
                     p.last_seq = None;
                     p.name = name;
+                    // It may be a game started again, with no puppets: what it sees is
+                    // sent again as it comes into view.
+                    p.sees = 0;
                     let id = p.id;
                     // A Hello starts the reliable stream again (the guest may have started
                     // again, or lost what was on the way).
@@ -1544,7 +1710,7 @@ impl Session {
                     self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)) }, from);
                     return;
                 }
-                let Some(id) = (1..=MAX_GUESTS as u8).find(|i| self.peers.iter().all(|p| p.id != *i)) else {
+                let Some(id) = (1..=self.capacity as u8).find(|i| self.peers.iter().all(|p| p.id != *i)) else {
                     self.sock_send(&Msg::Full { proof: self.admission.answer(token, None) }, from);
                     return;
                 };
@@ -1571,16 +1737,16 @@ impl Session {
                 if !stale {
                     p.last_seq = Some(seq);
                 }
+                if !stale {
+                    p.last_state = Some(state);
+                }
                 if back {
                     self.push_event(Event::Back(id));
                 }
                 if stale {
                     return;
                 }
-                let relay = Msg::State { id, seq, state };
-                for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
-                    self.sock_send(&relay, addr);
-                }
+                self.relay_state(id, seq, state);
                 self.push_event(Event::State { id, state });
             }
             Msg::Ping => {
@@ -1601,8 +1767,10 @@ impl Session {
                     self.push_event(Event::Look { id, look: look.clone() });
                 }
                 // Each time (it comes again every LOOK_EVERY): a guest who joined since has it.
+                // With interest, only to those who have it in view (the others get it when it
+                // comes into view).
                 let relay = Msg::Look { id, look };
-                for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
+                for addr in self.viewers_of(id) {
                     self.sock_send(&relay, addr);
                 }
             }
@@ -1679,7 +1847,7 @@ impl Session {
                 }
             }
             // Dropped by the guard: only the host sends these.
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Away { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
         }
     }
@@ -1710,6 +1878,9 @@ impl Session {
     /// The host drops guest `id`: the others are told, and the game.
     fn drop_peer(&mut self, id: u8) {
         self.peers.retain(|p| p.id != id);
+        for p in &mut self.peers {
+            p.sees &= !bit(id);
+        }
         self.guard.drop_guest(id);
         self.relay_bye(id);
         self.push_event(Event::Left(id));
@@ -1791,7 +1962,7 @@ impl Session {
                 *last_hello = None;
             }
             Msg::State { id: peer, seq, state } => {
-                if Some(peer) == me || peer as usize > MAX_GUESTS {
+                if Some(peer) == me || peer as usize > MAX_PEERS {
                     return;
                 }
                 let joined = self.guest_peer(peer, now);
@@ -1813,7 +1984,7 @@ impl Session {
                 }
             }
             Msg::Look { id: peer, look } => {
-                if Some(peer) == me || peer as usize > MAX_GUESTS {
+                if Some(peer) == me || peer as usize > MAX_PEERS {
                     return;
                 }
                 let joined = self.guest_peer(peer, now);
@@ -1840,9 +2011,18 @@ impl Session {
                     self.push_event(Event::Left(peer));
                 }
             }
+            Msg::Away { id: peer } => {
+                // Its copies, and one for a player this guest never had, change nothing.
+                if Some(peer) != me && peer != 0 {
+                    if let Some(i) = self.peers.iter().position(|p| p.id == peer) {
+                        self.peers.remove(i);
+                        self.push_event(Event::Away(peer));
+                    }
+                }
+            }
             Msg::Names { names } => {
                 for (peer, name) in names {
-                    if Some(peer) == me || name.is_empty() || peer as usize > MAX_GUESTS {
+                    if Some(peer) == me || name.is_empty() || peer as usize > MAX_PEERS {
                         continue;
                     }
                     if self.guest_peer(peer, now) {
@@ -2089,6 +2269,16 @@ impl Link {
         self.with(|s| s.set_look(look));
     }
 
+    /// [`Session::set_capacity`].
+    pub fn set_capacity(&self, guests: usize) {
+        self.with(|s| s.set_capacity(guests));
+    }
+
+    /// [`Session::set_interest`].
+    pub fn set_interest(&self, interest: Option<Interest>) {
+        self.with(|s| s.set_interest(interest));
+    }
+
     pub fn set_lobby(&self, key: u32) {
         self.with(|s| s.set_lobby(key));
     }
@@ -2268,6 +2458,31 @@ pub fn new_token() -> u64 {
     h.finish().max(1)
 }
 
+/// Bytes of names one [`Msg::Names`] page carries at most [design: well under a packet,
+/// with room for the transport's own].
+pub const NAMES_PAGE: usize = 1000;
+
+/// Names in pages of at most [`NAMES_PAGE`] bytes on the wire (each name cut to
+/// [`NAME_MAX`], as [`put_name`] sends it); none for none.
+fn names_pages(names: impl Iterator<Item = (u8, String)>) -> Vec<Vec<(u8, String)>> {
+    let mut pages = Vec::new();
+    let mut page = Vec::new();
+    let mut bytes = 0;
+    for (id, name) in names {
+        let n = 2 + name.len().min(NAME_MAX);
+        if !page.is_empty() && bytes + n > NAMES_PAGE {
+            pages.push(std::mem::take(&mut page));
+            bytes = 0;
+        }
+        bytes += n;
+        page.push((id, name));
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    pages
+}
+
 fn put_name(b: &mut Vec<u8>, name: &str) {
     let name = crate::guard::clean_name(name);
     b.push(name.len() as u8);
@@ -2296,9 +2511,10 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         }
         Msg::Who => b.push(6),
         Msg::Kicked { banned } => b.extend_from_slice(&[40, u8::from(*banned)]),
+        Msg::Away { id } => b.extend_from_slice(&[41, *id]),
         Msg::Ping => b.push(7),
         Msg::Names { names } => {
-            let names: Vec<_> = names.iter().take(MAX_GUESTS + 1).collect();
+            let names: Vec<_> = names.iter().take(MAX_PEERS + 1).collect();
             b.extend_from_slice(&[21, names.len() as u8]);
             for (id, name) in names {
                 b.push(*id);
@@ -2552,6 +2768,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         5 => Msg::Bye { id: r.u8()? },
         6 => Msg::Who,
         40 => Msg::Kicked { banned: r.u8()? != 0 },
+        41 => Msg::Away { id: r.u8()? },
         7 => Msg::Ping,
         8 => {
             let id = r.u8()?;
@@ -2563,7 +2780,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         }
         21 => {
             let n = r.u8()? as usize;
-            if n > MAX_GUESTS + 1 {
+            if n > MAX_PEERS + 1 {
                 return None;
             }
             let mut names = Vec::with_capacity(n);
@@ -3292,8 +3509,8 @@ mod tests {
         assert!(decode(&hello).is_none());
         // Too many names.
         let mut names = header(21);
-        names.push(MAX_GUESTS as u8 + 2);
-        for i in 0..MAX_GUESTS as u8 + 2 {
+        names.push(MAX_PEERS as u8 + 2);
+        for i in 0..MAX_PEERS as u8 + 2 {
             names.extend_from_slice(&[i, 0]);
         }
         assert!(decode(&names).is_none());
@@ -3355,6 +3572,130 @@ mod tests {
 
     fn addr(n: u8) -> SocketAddr {
         SocketAddr::from(([10, 0, 0, n], 47_960))
+    }
+
+    #[test]
+    fn a_host_takes_guests_up_to_its_capacity() {
+        let (mut host, mut guests, _) = host_and(MAX_GUESTS + 3);
+        host.set_capacity(MAX_GUESTS + 2);
+        assert_eq!(host.capacity(), MAX_GUESTS + 2);
+        let mut clock = Instant::now();
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        let seen = run(&mut all, &mut clock, Duration::from_millis(20), |seen| seen[1..].iter().all(|s| s.iter().any(|e| matches!(e, Event::Welcomed(_) | Event::Refused))));
+        let welcomed = seen[1..].iter().filter(|s| welcomed(s)).count();
+        let refused = seen[1..].iter().filter(|s| s.contains(&Event::Refused)).count();
+        assert_eq!((welcomed, refused), (MAX_GUESTS + 2, 1));
+        // The bounds hold whatever is asked.
+        host.set_capacity(10_000);
+        assert_eq!(host.capacity(), MAX_PEERS);
+        host.set_capacity(0);
+        assert_eq!(host.capacity(), 1);
+    }
+
+    #[test]
+    fn names_go_in_pages_that_fit() {
+        let long = "N".repeat(NAME_MAX);
+        let names: Vec<(u8, String)> = (0..=MAX_PEERS as u8).map(|i| (i, long.clone())).collect();
+        let pages = names_pages(names.clone().into_iter());
+        assert!(pages.len() > 1);
+        let mut back = Vec::new();
+        for page in pages {
+            let bytes = encode(&Msg::Names { names: page });
+            assert!(bytes.len() <= NAMES_PAGE + 8, "{}", bytes.len());
+            let Some(Msg::Names { names }) = decode(&bytes) else { panic!("does not parse") };
+            back.extend(names);
+        }
+        assert_eq!(back, names);
+        // Every player's name in one list still parses (the bound is the protocol's).
+        assert!(decode(&encode(&Msg::Names { names: names.clone() })).is_some());
+        assert_eq!(decode(&encode(&Msg::Away { id: 64 })), Some(Msg::Away { id: 64 }));
+        assert!(names_pages(std::iter::empty()).is_empty());
+    }
+
+    /// Guests that are welcomed and have said where they are, by interest.
+    fn spread(spots: &[PlayerState]) -> (Session, Vec<Session>, Instant) {
+        let (mut host, mut guests, _) = host_and(spots.len());
+        host.set_capacity(spots.len());
+        host.set_interest(Some(crate::interest::Interest::RP));
+        for (g, s) in guests.iter_mut().zip(spots) {
+            g.set_state(*s);
+            g.set_look(vec![7; 4]);
+        }
+        let mut clock = Instant::now();
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        run(&mut all, &mut clock, Duration::from_millis(20), |seen| seen[1..].iter().all(|s| welcomed(s)));
+        (host, guests, clock)
+    }
+
+    fn states_from(seen: &[Event]) -> std::collections::BTreeSet<u8> {
+        seen.iter().filter_map(|e| if let Event::State { id, .. } = e { Some(*id) } else { None }).collect()
+    }
+
+    #[test]
+    fn interest_passes_each_guest_only_the_players_near_it() {
+        use crate::interest::CELL;
+        let world = Place::Exterior(0xDA726);
+        let a = PlayerState::at(world, [100.0, 100.0, 0.0], 0.0);
+        let b = PlayerState::at(world, [300.0, 100.0, 0.0], 0.0);
+        let c = PlayerState::at(world, [CELL * 20.0, 100.0, 0.0], 0.0);
+        let d = PlayerState::at(Place::Interior(0xA002), [100.0, 100.0, 0.0], 0.0);
+        let (mut host, mut guests, mut clock) = spread(&[a, b, c, d]);
+        let ids: Vec<u8> = guests.iter().map(|g| g.id().unwrap()).collect();
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        let mut rounds = 0;
+        let seen = run(&mut all, &mut clock, Duration::from_millis(20), |_| {
+            rounds += 1;
+            rounds > 40
+        });
+        // The host hears everyone; A and B each other only; C and D no one.
+        assert_eq!(states_from(&seen[0]), ids.iter().copied().collect());
+        assert_eq!(states_from(&seen[1]), [ids[1]].into());
+        assert_eq!(states_from(&seen[2]), [ids[0]].into());
+        assert!(states_from(&seen[3]).is_empty(), "{:?}", seen[3]);
+        assert!(states_from(&seen[4]).is_empty(), "{:?}", seen[4]);
+        // A gets B's look and name with it; nothing of the far players.
+        assert!(seen[1].iter().any(|e| matches!(e, Event::Look { id, .. } if *id == ids[1])));
+        assert!(seen[1].iter().any(|e| matches!(e, Event::Named { id, name } if *id == ids[1] && name == "G1")));
+        assert!(!seen[1].iter().any(|e| matches!(e, Event::Joined { id, .. } | Event::Named { id, .. } | Event::Look { id, .. } if *id == ids[2] || *id == ids[3])));
+        // No one is shown lost: a far player is not heard, not missing.
+        assert!(!seen.iter().flatten().any(|e| matches!(e, Event::Lost(_))));
+
+        // C walks over to A: both hear each other. Then B leaves for the interior: A and B
+        // are told it is away, and B comes into D's view.
+        all[3].set_state(PlayerState::at(world, [CELL * 1.5, 100.0, 0.0], 0.0));
+        all[2].set_state(PlayerState::at(Place::Interior(0xA002), [0.0, 0.0, 0.0], 0.0));
+        // The host takes a jump once the guest has kept to it for a while (the guard's).
+        let mut rounds = 0;
+        let seen = run(&mut all, &mut clock, Duration::from_millis(20), |_| {
+            rounds += 1;
+            rounds > 40 + (crate::guard::SETTLE.as_millis() / 20) as usize
+        });
+        assert!(states_from(&seen[1]).contains(&ids[2]), "A hears C");
+        assert!(states_from(&seen[3]).contains(&ids[0]), "C hears A");
+        assert!(seen[1].contains(&Event::Away(ids[1])), "A is told B is away: {:?}", seen[1]);
+        assert!(states_from(&seen[4]).contains(&ids[1]), "D hears B inside");
+        assert!(!seen.iter().flatten().any(|e| matches!(e, Event::Lost(_) | Event::Left(_))));
+    }
+
+    #[test]
+    fn far_players_come_at_a_fraction_of_the_rate() {
+        use crate::interest::CELL;
+        let world = Place::Exterior(0xDA726);
+        let a = PlayerState::at(world, [100.0, 100.0, 0.0], 0.0);
+        let near = PlayerState::at(world, [CELL, 100.0, 0.0], 0.0);
+        let far = PlayerState::at(world, [CELL * 3.0, 100.0, 0.0], 0.0);
+        let (mut host, mut guests, mut clock) = spread(&[a, near, far]);
+        let ids: Vec<u8> = guests.iter().map(|g| g.id().unwrap()).collect();
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        let mut rounds = 0;
+        let seen = run(&mut all, &mut clock, Duration::from_millis(50), |_| {
+            rounds += 1;
+            rounds > 100
+        });
+        let count = |id: u8| seen[1].iter().filter(|e| matches!(e, Event::State { id: i, .. } if *i == id)).count();
+        let (n, f) = (count(ids[1]), count(ids[2]));
+        assert!(n >= 60, "near {n}");
+        assert!(f >= 8 && f * 3 < n, "far {f}, near {n}");
     }
 
     /// A host and a guest over the in-memory transport: the guest is welcomed, and each

@@ -86,6 +86,8 @@ pub enum Kind {
     Clock,
     Scene,
     Actors,
+    /// A player left a guest's view, from the host only.
+    Away,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -127,7 +129,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
         Kind::Hello => r(10.0, 5.0),
         Kind::Look => r(10.0, 5.0),
-        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Names => r(10.0, 10.0),
+        Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Names | Kind::Away => r(10.0, 10.0),
         Kind::Item(repl_kind::CARRY) => r(60.0, 30.0),
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
@@ -138,8 +140,9 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
 }
 
 /// Token buckets kept, at most, one per sender address and kind [design: the guests' and
-/// whoever else is knocking; the bucket heard from least lately goes first].
-pub const BUCKETS_MAX: usize = 256;
+/// whoever else is knocking, room for a dedicated server's [`crate::net::MAX_PEERS`] guests
+/// with several kinds each; the bucket heard from least lately goes first].
+pub const BUCKETS_MAX: usize = 1024;
 /// The world's bounds for a player's feet, game units [design: far past any worldspace's
 /// cells, which span tens of thousands of units].
 pub const WORLD_XY: f32 = 1_000_000.0;
@@ -449,7 +452,7 @@ impl Guard {
             return Err(Reason::Rate);
         }
         match msg {
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Away { .. } => Err(Reason::HostOnly),
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;
@@ -720,7 +723,7 @@ mod tests {
     fn buckets_are_bounded() {
         let mut g = Guard::default();
         let now = Instant::now();
-        for i in 0..1000u32 {
+        for i in 0..BUCKETS_MAX as u32 + 1000 {
             let from = SocketAddr::from(([10, 1, (i >> 8) as u8, i as u8], 1));
             let _ = g.check(from, None, &mut Msg::Ping, now);
         }

@@ -89,7 +89,9 @@ pub fn decode_part(b: &[u8]) -> Option<Part> {
         return None;
     }
     let stacks = b[9..]
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|e| (u32::from_le_bytes(e[0..4].try_into().unwrap()), i32::from_le_bytes(e[4..8].try_into().unwrap())))
         .collect();
     Some((b[0], serial, part, parts, stacks))
