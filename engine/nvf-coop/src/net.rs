@@ -65,7 +65,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
-use crate::interest::{bit, Interest, Players, Tier};
+use crate::interest::{Interest, Players, Tier};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
 use crate::seam::{Admission, Admit, Transport};
 
@@ -88,16 +88,28 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// 151: up to [`MAX_PEERS`] guests (a dedicated server's), the host's paged
 /// [`Msg::Names`], and [`Msg::Away`] (kind 41) for a player who left a guest's view
 /// ([`crate::interest`]).
+/// 152: the host's bundles ([`BUNDLE`], kind 42): the players' states it relays to one
+/// guest in one tick go in as few packets as fit, and up to [`MAX_PEERS`] is 254.
 /// A game joins only a host of exactly its own version, so a build with the item and one
 /// without it never meet.
-pub const VERSION: u8 = 151;
+pub const VERSION: u8 = 152;
 /// The guests a co-op host takes unless told otherwise ([`Session::set_capacity`]).
 pub const MAX_GUESTS: usize = 5;
 /// The most guests any host takes (a dedicated server's, [`Session::set_capacity`]), and
 /// so the highest player id on the wire: the protocol's bound on players, its lists and
-/// its byte counts [design: FALLOUT RP's first target of 64 players].
-pub const MAX_PEERS: usize = 64;
+/// its byte counts [design: every id a byte holds but the host's 0 and the "anyone" 255
+/// ([`crate::action`]); guests past this need wider ids or a second server].
+pub const MAX_PEERS: usize = 254;
 pub const SEND_HZ: u32 = 20;
+/// A bundle's kind byte: after the header, messages each as a little-endian `u16` length
+/// and the message without its header (its kind byte and body), host to guest only
+/// [design: in a crowd one guest hears dozens of states a tick, and a packet each cost the
+/// host a seal and a send each, the most of its time; a guest takes them as if each came
+/// alone].
+pub const BUNDLE: u8 = 42;
+/// A bundle's bytes at most, header included [design: as a reliable packet's,
+/// [`crate::rel::PACKET_BUDGET`], under any path's MTU with the seal's bytes].
+pub const BUNDLE_MAX: usize = 1150;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).
 pub const LOST_AFTER: Duration = Duration::from_secs(4);
 /// A lost peer that has not come back after this long is dropped, and a guest stops trying.
@@ -821,7 +833,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { id, addr: None, token: 0, last_heard: now, spoke: false, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: 0, close: crate::interest::ALL, welcomed: None }
+        Self { id, addr: None, token: 0, last_heard: now, spoke: false, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: Players::NONE, close: crate::interest::ALL, welcomed: None }
     }
 
     /// Keep `look`; whether it is new.
@@ -930,6 +942,8 @@ pub struct Session {
     /// [`TRAFFIC_ADDRS`] addresses.
     sent: RefCell<HashMap<SocketAddr, u64>>,
     heard: HashMap<SocketAddr, u64>,
+    /// The host's bundles being filled this tick, one per guest's address ([`BUNDLE`]).
+    bundles: HashMap<SocketAddr, Vec<u8>>,
     /// The host's checks on its guests' messages.
     guard: Guard,
     /// The world's messages, both ways.
@@ -991,6 +1005,7 @@ impl Session {
             host_epoch: None,
             sent: RefCell::new(HashMap::new()),
             heard: HashMap::new(),
+            bundles: HashMap::new(),
             guard: Guard::default(),
             world: WorldWire { hit_seq: new_token() as u16, ..WorldWire::default() },
             started: Instant::now(),
@@ -1016,7 +1031,7 @@ impl Session {
     pub fn set_interest(&mut self, interest: Option<Interest>) {
         self.interest = interest.map(Interest::sane);
         for p in &mut self.peers {
-            p.sees = 0;
+            p.sees = Players::NONE;
         }
         self.last_names = None;
     }
@@ -1365,6 +1380,7 @@ impl Session {
                 Some(state) if self.is_host() => {
                     self.seq = self.seq.wrapping_add(1);
                     self.relay_state(0, self.seq, state);
+                    self.flush_bundles();
                 }
                 Some(state) => {
                     self.seq = self.seq.wrapping_add(1);
@@ -1488,19 +1504,19 @@ impl Session {
         let mut lost = Vec::new();
         for o in self.peers.iter_mut().filter(|o| o.id != id) {
             let Some(addr) = o.addr else { continue };
-            let held = o.sees & bit(id) != 0;
+            let held = o.sees.has(id);
             match rule.tier(o.last_state.as_ref(), &state, held) {
                 Tier::Out if held => {
-                    o.sees &= !bit(id);
+                    o.sees.remove(id);
                     lost.push(addr);
                 }
                 Tier::Out => {}
                 _ if !held => {
-                    o.sees |= bit(id);
+                    o.sees.add(id);
                     gained.push(addr);
                 }
                 // In a crowd, a near player not among the nearest comes as a far one.
-                Tier::Near if o.close & bit(id) == 0 => {
+                Tier::Near if !o.close.has(id) => {
                     if rule.sends(Tier::Far, seq) {
                         keep.push(addr);
                     }
@@ -1509,20 +1525,23 @@ impl Session {
                 _ => {}
             }
         }
-        let relay = Msg::State { id, seq, state };
+        let relay = encode(&Msg::State { id, seq, state });
         for addr in gained {
             if let Some(look) = &look {
-                self.sock_send(&Msg::Look { id, look: look.clone() }, addr);
+                self.bundle(&encode(&Msg::Look { id, look: look.clone() }), addr);
             }
             if !name.is_empty() {
-                self.sock_send(&Msg::Names { names: vec![(id, name.clone())] }, addr);
+                self.bundle(&encode(&Msg::Names { names: vec![(id, name.clone())] }), addr);
             }
-            self.sock_send(&relay, addr);
+            self.bundle(&relay, addr);
         }
         for addr in keep {
-            self.sock_send(&relay, addr);
+            self.bundle(&relay, addr);
         }
         for addr in lost {
+            // After any state of this player still waiting for that guest, and each copy
+            // a packet of its own.
+            self.flush_bundle(addr);
             for _ in 0..COPIES {
                 self.sock_send(&Msg::Away { id }, addr);
             }
@@ -1545,7 +1564,7 @@ impl Session {
     /// have it in view.
     fn viewers_of(&self, id: u8) -> Vec<SocketAddr> {
         let all = self.interest.is_none();
-        self.peers.iter().filter(|o| o.id != id && (all || o.sees & bit(id) != 0)).filter_map(|o| o.addr).collect()
+        self.peers.iter().filter(|o| o.id != id && (all || o.sees.has(id))).filter_map(|o| o.addr).collect()
     }
 
     /// The host sends every player's name, in pages that fit a packet: to every guest, or
@@ -1554,7 +1573,7 @@ impl Session {
         let everyone: Vec<(u8, String)> = std::iter::once((0, self.own_name.clone())).chain(self.peers.iter().map(|p| (p.id, p.name.clone()))).collect();
         for o in &self.peers {
             let Some(addr) = o.addr else { continue };
-            let names = everyone.iter().filter(|(id, _)| self.interest.is_none() || *id == 0 || o.sees & bit(*id) != 0).cloned();
+            let names = everyone.iter().filter(|(id, _)| self.interest.is_none() || *id == 0 || o.sees.has(*id)).cloned();
             for page in names_pages(names) {
                 self.sock_send(&Msg::Names { names: page }, addr);
             }
@@ -1600,17 +1619,63 @@ impl Session {
         let _ = self.transport.send_to(&bytes, to);
     }
 
+    /// Add an encoded message to the bundle for `to` ([`BUNDLE`]), sending the bundle
+    /// first when it is full.
+    fn bundle(&mut self, encoded: &[u8], to: SocketAddr) {
+        let part = &encoded[PREFIX..];
+        if self.bundles.get(&to).is_some_and(|b| b.len() + 2 + part.len() > BUNDLE_MAX) {
+            self.flush_bundle(to);
+        }
+        let b = self.bundles.entry(to).or_insert_with(|| {
+            let mut b = Vec::with_capacity(BUNDLE_MAX);
+            b.extend_from_slice(&MAGIC);
+            b.extend_from_slice(&[VERSION, BUNDLE]);
+            b
+        });
+        b.extend_from_slice(&(part.len() as u16).to_le_bytes());
+        b.extend_from_slice(part);
+    }
+
+    /// Send the bundle for `to`, if any: a lone message as itself.
+    fn flush_bundle(&mut self, to: SocketAddr) {
+        let Some(b) = self.bundles.remove(&to) else { return };
+        let bytes = finish_bundle(b);
+        let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
+        tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
+        let _ = self.transport.send_to(&bytes, to);
+    }
+
+    fn flush_bundles(&mut self) {
+        let addrs: Vec<SocketAddr> = self.bundles.keys().copied().collect();
+        for to in addrs {
+            self.flush_bundle(to);
+        }
+    }
+
     fn receive(&mut self, now: Instant) {
         let mut buf = [0u8; 1500];
         // A transport error other than "nothing waiting" ends this tick's reading.
         while let Ok(Some((n, from))) = self.transport.recv_from(&mut buf) {
             self.handle(&buf[..n], from, now);
         }
+        self.flush_bundles();
     }
 
     fn handle(&mut self, bytes: &[u8], from: SocketAddr, now: Instant) {
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.heard, from, bytes.len() as u64 + UDP_OVERHEAD, known);
+        if !self.is_host() && bytes.len() > PREFIX && bytes[..MAGIC.len()] == MAGIC && bytes[MAGIC.len()] == VERSION && bytes[PREFIX] == BUNDLE {
+            for part in unbundle(&bytes[PREFIX + 1..]) {
+                let mut one = Vec::with_capacity(PREFIX + part.len());
+                one.extend_from_slice(&MAGIC);
+                one.push(VERSION);
+                one.extend_from_slice(part);
+                if let Some(msg) = decode(&one) {
+                    self.guest_handle(msg, from, now);
+                }
+            }
+            return;
+        }
         let Some(msg) = decode(bytes) else {
             if let (true, Some(id)) = (self.is_host(), self.peer_at(from)) {
                 self.guard.note_bad(id);
@@ -1726,7 +1791,7 @@ impl Session {
                     p.name = name;
                     // It may be a game started again, with no puppets: what it sees is
                     // sent again as it comes into view.
-                    p.sees = 0;
+                    p.sees = Players::NONE;
                     let id = p.id;
                     // A Hello starts the reliable stream again (the guest may have started
                     // again, or lost what was on the way).
@@ -1917,7 +1982,7 @@ impl Session {
     fn drop_peer(&mut self, id: u8) {
         self.peers.retain(|p| p.id != id);
         for p in &mut self.peers {
-            p.sees &= !bit(id);
+            p.sees.remove(id);
         }
         self.guard.drop_guest(id);
         self.relay_bye(id);
@@ -2527,6 +2592,31 @@ fn put_name(b: &mut Vec<u8>, name: &str) {
     let name = crate::guard::clean_name(name);
     b.push(name.len() as u8);
     b.extend_from_slice(name.as_bytes());
+}
+
+/// The bytes before a message's kind: the magic and the version.
+const PREFIX: usize = MAGIC.len() + 1;
+
+/// A bundle's messages ([`BUNDLE`]; `b`: what follows its header), each without its
+/// header; a message cut short ends it.
+fn unbundle(mut b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (len, rest) = b.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_le_bytes(*len));
+        let part = rest.get(..len)?;
+        b = &rest[len..];
+        Some(part)
+    })
+}
+
+/// A bundle ready to send: one with a lone message, that message as itself.
+fn finish_bundle(b: Vec<u8>) -> Vec<u8> {
+    let lone = b.len() >= PREFIX + 3 && usize::from(u16::from_le_bytes([b[PREFIX + 1], b[PREFIX + 2]])) + PREFIX + 3 == b.len();
+    if lone {
+        [&b[..PREFIX], &b[PREFIX + 3..]].concat()
+    } else {
+        b
+    }
 }
 
 pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
@@ -3584,11 +3674,13 @@ mod tests {
         hello.push(NAME_MAX as u8 + 1);
         hello.extend_from_slice(&[b'a'; NAME_MAX + 1]);
         assert!(decode(&hello).is_none());
-        // Too many names.
+        // Too many names (when the byte count can say so), or fewer names than counted.
         let mut names = header(21);
-        names.push(MAX_PEERS as u8 + 2);
-        for i in 0..MAX_PEERS as u8 + 2 {
-            names.extend_from_slice(&[i, 0]);
+        let over = (MAX_PEERS + 2).min(255);
+        names.push(over as u8);
+        let sent = if over > MAX_PEERS + 1 { over } else { over - 1 };
+        for i in 0..sent {
+            names.extend_from_slice(&[i as u8, 0]);
         }
         assert!(decode(&names).is_none());
         // A look too long.
@@ -3706,6 +3798,58 @@ mod tests {
 
     fn states_from(seen: &[Event]) -> std::collections::BTreeSet<u8> {
         seen.iter().filter_map(|e| if let Event::State { id, .. } = e { Some(*id) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_hosts_relays_to_one_guest_go_in_bundles() {
+        let (mut host, _, _) = host_and(0);
+        let to = addr(1);
+        let state = |id: u8| Msg::State { id, seq: 1, state: PlayerState::at(Place::Interior(7), [f32::from(id), 0.0, 0.0], 0.0) };
+        // Up to a bundle's bytes go together, in order; the rest start the next one.
+        let one = encode(&state(1)).len() - PREFIX + 2;
+        let fit = (BUNDLE_MAX - PREFIX - 1) / one;
+        for id in 1..=fit as u8 + 1 {
+            host.bundle(&encode(&state(id)), to);
+        }
+        let b = host.bundles[&to].clone();
+        assert_eq!(b[PREFIX], BUNDLE);
+        assert!(b.len() <= BUNDLE_MAX);
+        let back: Vec<Msg> = unbundle(&b[PREFIX + 1..]).map(|p| decode(&[&b[..PREFIX], p].concat()).unwrap()).collect();
+        assert_eq!(back, vec![state(fit as u8 + 1)], "the first {fit} went when the next did not fit");
+        // A lone message goes as itself; a cut one ends the bundle.
+        assert_eq!(finish_bundle(b.clone()), encode(&state(fit as u8 + 1)));
+        host.bundle(&encode(&state(9)), to);
+        let two = host.bundles.remove(&to).unwrap();
+        assert_eq!(finish_bundle(two.clone()), two);
+        assert_eq!(unbundle(&two[PREFIX + 1..two.len() - 1]).count(), 1);
+    }
+
+    #[test]
+    fn a_guest_takes_each_message_of_a_bundle_and_a_host_takes_none() {
+        let (mut host, mut guests, haddr) = host_and(1);
+        let mut clock = Instant::now();
+        {
+            let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+            run(&mut all, &mut clock, Duration::from_millis(20), |seen| welcomed(&seen[1]));
+        }
+        let me = guests[0].id().unwrap();
+        let state = |id: u8| Msg::State { id, seq: 5, state: PlayerState::at(Place::Interior(7), [1.0, 2.0, 3.0], 0.0) };
+        let mut b = [&MAGIC[..], &[VERSION, BUNDLE]].concat();
+        for msg in [state(me + 1), Msg::Names { names: vec![(me + 1, "Ann".into())] }, state(me + 2)] {
+            let part = encode(&msg)[PREFIX..].to_vec();
+            b.extend_from_slice(&(part.len() as u16).to_le_bytes());
+            b.extend_from_slice(&part);
+        }
+        guests[0].take_events();
+        guests[0].handle(&b, haddr, clock);
+        let seen = guests[0].take_events();
+        assert_eq!(states_from(&seen), [me + 1, me + 2].into());
+        assert!(seen.iter().any(|e| matches!(e, Event::Named { id, name } if *id == me + 1 && name == "Ann")), "{seen:?}");
+        // A guest's bundle to the host is nothing the host takes.
+        let gaddr = host.paths()[0].1.unwrap();
+        host.take_events();
+        host.handle(&b, gaddr, clock);
+        assert!(states_from(&host.take_events()).is_empty());
     }
 
     #[test]
