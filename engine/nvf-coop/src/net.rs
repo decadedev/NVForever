@@ -92,6 +92,9 @@ pub const MAGIC: [u8; 4] = *b"NVCO";
 /// guest in one tick go in as few packets as fit, and up to [`MAX_PEERS`] is 254.
 /// 153: [`Msg::Voice`] (kind 43), players' voices relayed by a dedicated server (FALLOUT
 /// RP's proximity voice and voice radio).
+/// 160 also: [`Msg::ActorsUp`] (kind 44), a guest's poses of the NPCs it runs for a
+/// dedicated server, under the server's grant (FALLOUT RP's cell simulation owner,
+/// docs/realm.md).
 /// 160: a player's id is two bytes ([`PlayerId`], little-endian) everywhere a message
 /// carries one (welcome, state, look, goodbye, away, names and its count, revive, an
 /// action's sender), and [`MAX_PEERS`] is 4094 [design: a realm of many hosts gives each
@@ -684,6 +687,11 @@ pub enum Msg {
     /// listener: distance, mutes), heard over the radio when `radio` [design: the host
     /// decides who hears whom, never a client; FALLOUT RP's server, `voice.rs`].
     Voice { id: PlayerId, seq: u16, tier: u8, radio: bool, gain: u8, frame: Vec<u8> },
+    /// A guest's poses of the actors it runs for the host (guest to host only, sent once):
+    /// under grant `epoch` (the host's game gave it, and checks it), at `ms` of the guest's
+    /// session clock, at most [`ACTORS_PER_PACKET`] a message. The host never relays one
+    /// on its own; its game sends what it keeps with [`Msg::Actors`].
+    ActorsUp { epoch: u32, ms: u32, poses: Vec<ActorPose> },
 }
 
 impl Msg {
@@ -714,6 +722,7 @@ impl Msg {
             Msg::Actors { .. } => Kind::Actors,
             Msg::Away { .. } => Kind::Away,
             Msg::Voice { .. } => Kind::Voice,
+            Msg::ActorsUp { .. } => Kind::ActorsUp,
         }
     }
 }
@@ -795,6 +804,9 @@ pub enum Event {
     /// the range or radio it asks for (`gain` 0); on a guest, the host's relay of speaker
     /// `id`'s, at the host's `gain` for this player.
     Voice { id: PlayerId, seq: u16, tier: u8, radio: bool, gain: u8, frame: Vec<u8> },
+    /// Guest `id`'s poses of the actors it runs, under grant `epoch` ([`Msg::ActorsUp`];
+    /// host only). Unchecked: the game takes them only from a grant it holds current.
+    ActorsUp { id: PlayerId, epoch: u32, ms: u32, poses: Vec<ActorPose> },
 }
 
 impl Event {
@@ -803,7 +815,7 @@ impl Event {
     fn about(&self) -> Option<PlayerId> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) | Event::Away(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::ActorsUp { id, .. } => Some(*id),
             Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice { .. } => None,
         }
@@ -1333,6 +1345,19 @@ impl Session {
         for chunk in poses.chunks(ACTORS_PER_PACKET) {
             self.sock_send(&Msg::Actors { seq: self.world.actor_seq, ms, poses: chunk.to_vec() }, addr);
         }
+    }
+
+    /// This guest's poses of the actors it runs under the host's grant `epoch`, to the host
+    /// now ([`Msg::ActorsUp`], in messages of [`ACTORS_PER_PACKET`]; guests only, nothing
+    /// before the host answered). False when not sent.
+    pub fn send_actors_up(&mut self, epoch: u32, poses: &[ActorPose]) -> bool {
+        let Role::Guest { host: Some(host), id: Some(_), .. } = &self.role else { return false };
+        let host = *host;
+        let ms = self.started.elapsed().as_millis() as u32;
+        for chunk in poses.chunks(ACTORS_PER_PACKET) {
+            self.sock_send(&Msg::ActorsUp { epoch, ms, poses: chunk.to_vec() }, host);
+        }
+        true
     }
 
     /// A frame of this player's voice, to the host (guests only; nothing before the host
@@ -2013,6 +2038,16 @@ impl Session {
                 }
                 self.push_event(Event::Voice { id, seq, tier, radio, gain: 0, frame });
             }
+            Msg::ActorsUp { epoch, ms, poses } => {
+                let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else { return };
+                p.last_heard = now;
+                p.spoke = true;
+                let id = p.id;
+                if std::mem::take(&mut p.lost) {
+                    self.push_event(Event::Back(id));
+                }
+                self.push_event(Event::ActorsUp { id, epoch, ms, poses });
+            }
             // Dropped by the guard: only the host sends these.
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Away { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
@@ -2291,7 +2326,7 @@ impl Session {
                 }
             }
             // A guest's messages, for the host only.
-            Msg::Hello { .. } | Msg::Ping => {}
+            Msg::Hello { .. } | Msg::Ping | Msg::ActorsUp { .. } => {}
         }
     }
 
@@ -2588,6 +2623,11 @@ impl Link {
     /// [`Session::send_actors`].
     pub fn send_actors(&self, to: PlayerId, poses: &[ActorPose]) {
         self.with(|s| s.send_actors(to, poses));
+    }
+
+    /// See [`Session::send_actors_up`].
+    pub fn send_actors_up(&self, epoch: u32, poses: &[ActorPose]) -> bool {
+        self.with(|s| s.send_actors_up(epoch, poses))
     }
 
     /// See [`Session::send_voice`].
@@ -2938,6 +2978,16 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 p.write(&mut b);
             }
         }
+        Msg::ActorsUp { epoch, ms, poses } => {
+            b.push(44);
+            b.extend_from_slice(&epoch.to_le_bytes());
+            b.extend_from_slice(&ms.to_le_bytes());
+            let poses = &poses[..poses.len().min(ACTORS_PER_PACKET)];
+            b.push(poses.len() as u8);
+            for p in poses {
+                p.write(&mut b);
+            }
+        }
     }
     b
 }
@@ -3160,6 +3210,16 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             let mut pr = crate::repl::Reader(r.take(n * ACTOR_BYTES)?);
             let poses = (0..n).map(|_| ActorPose::read(&mut pr)).collect::<Option<Vec<_>>>()?;
             Msg::Actors { seq, ms, poses }
+        }
+        44 => {
+            let (epoch, ms) = (r.u32()?, r.u32()?);
+            let n = r.u8()? as usize;
+            if n == 0 || n > ACTORS_PER_PACKET {
+                return None;
+            }
+            let mut pr = crate::repl::Reader(r.take(n * ACTOR_BYTES)?);
+            let poses = (0..n).map(|_| ActorPose::read(&mut pr)).collect::<Option<Vec<_>>>()?;
+            Msg::ActorsUp { epoch, ms, poses }
         }
         _ => return None,
     };
@@ -3935,6 +3995,48 @@ mod tests {
             b[MAGIC.len() + 1 + 5] = flags;
             assert_eq!(decode(&b), None, "flags {flags}");
         }
+    }
+
+    /// A cell owner's poses round-trip under their grant; empty, too many and trailing
+    /// bytes do not parse.
+    #[test]
+    fn actors_up_round_trips_and_its_bounds_hold() {
+        let m = Msg::ActorsUp { epoch: 0xDEAD_BEEF, ms: 7, poses: (0..ACTORS_PER_PACKET as u32).map(pose).collect() };
+        assert_eq!(decode(&encode(&m)), Some(m));
+        let m = Msg::ActorsUp { epoch: 1, ms: 0, poses: vec![pose(3)] };
+        let b = encode(&m);
+        assert_eq!(decode(&b), Some(m));
+        let mut empty = encode(&Msg::ActorsUp { epoch: 1, ms: 0, poses: vec![pose(3)] });
+        let at = MAGIC.len() + 1 + 9;
+        empty[at] = 0;
+        empty.truncate(at + 1);
+        assert_eq!(decode(&empty), None);
+        let mut many = encode(&Msg::ActorsUp { epoch: 1, ms: 0, poses: vec![pose(3)] });
+        many[at] = ACTORS_PER_PACKET as u8 + 1;
+        many.resize(at + 1 + (ACTORS_PER_PACKET + 1) * ACTOR_BYTES, 0);
+        assert_eq!(decode(&many), None);
+        let mut long = b.clone();
+        long.push(0);
+        assert_eq!(decode(&long), None);
+    }
+
+    /// A guest's poses reach the host with the sender's id and the grant it named, in
+    /// packets of ACTORS_PER_PACKET; the host sends none, and no other guest hears them.
+    #[test]
+    fn actors_up_go_to_the_host_only() {
+        let (mut host, mut guests, _) = host_and(2);
+        let mut clock = Instant::now();
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        run(&mut all, &mut clock, Duration::from_millis(20), |seen| seen[1..].iter().all(|s| welcomed(s)));
+        let id = guests[0].id().unwrap();
+        let poses: Vec<ActorPose> = (0..ACTORS_PER_PACKET as u32 + 5).map(pose).collect();
+        assert!(guests[0].send_actors_up(42, &poses));
+        assert!(!host.send_actors_up(42, &poses), "the host runs its own, it does not send them up");
+        let mut all: Vec<&mut Session> = std::iter::once(&mut host).chain(guests.iter_mut()).collect();
+        let seen = settle(&mut all, &mut clock, Duration::from_millis(20));
+        let up: Vec<(PlayerId, u32, usize)> = seen[0].iter().filter_map(|e| match e { Event::ActorsUp { id, epoch, poses, .. } => Some((*id, *epoch, poses.len())), _ => None }).collect();
+        assert_eq!(up, vec![(id, 42, ACTORS_PER_PACKET), (id, 42, 5)]);
+        assert!(!seen[2].iter().any(|e| matches!(e, Event::ActorsUp { .. } | Event::Actors { .. })));
     }
 
     /// A guest's voice reaches the host with the sender's id and the range it asked for;

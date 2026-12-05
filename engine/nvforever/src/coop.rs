@@ -1934,6 +1934,9 @@ fn take_events(
                 coop.joining = Joining::Found;
                 notes.push(trf("Joined the host's game as player {n}", &[("n", &(id + 1))]));
             }
+            // A guest's poses of the NPCs it runs (`Msg::ActorsUp`): for a dedicated server's
+            // cell owners only; a co-op host runs its own world and takes none.
+            Event::ActorsUp { .. } => {}
             Event::Voice { id, seq, tier: _, radio, gain, frame } => {
                 // FALLOUT RP: a voice the server relayed to this player (`voice`).
                 if !is_host {

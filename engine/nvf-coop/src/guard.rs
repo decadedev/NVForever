@@ -90,6 +90,8 @@ pub enum Kind {
     Away,
     /// A frame of a player's voice, both ways.
     Voice,
+    /// A guest's poses of the actors it runs for the host, guest to host only.
+    ActorsUp,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -134,6 +136,9 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Names | Kind::Away => r(10.0, 10.0),
         // A frame every 20 ms (50 a second), with room for a burst after a stall.
         Kind::Voice => r(30.0, 60.0),
+        // A cell owner's actors: a few packets each network tick (60 poses each) for a
+        // busy cell or two, with room after a stall.
+        Kind::ActorsUp => r(4.0 * TICKS, 3.0 * TICKS),
         Kind::Item(repl_kind::CARRY) => r(60.0, 30.0),
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
@@ -470,6 +475,7 @@ impl Guard {
             }
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),
             Msg::Voice { frame, tier, .. } => bounded(frame.len() <= crate::net::VOICE_FRAME_MAX && *tier <= 2),
+            Msg::ActorsUp { poses, .. } => bounded(!poses.is_empty() && poses.len() <= crate::repl::ACTORS_PER_PACKET),
             Msg::Rel { frame, .. } => bounded(frame_fits(frame)),
             Msg::State { state, .. } => {
                 state_bounds(state)?;
