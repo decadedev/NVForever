@@ -123,19 +123,79 @@ fn numbering(lo: &LoadOrder, plugin: &NewPlugin) -> (Option<usize>, usize, u32) 
 /// The load-order FormIDs [`write_plugin`] gives `plugin.records` (an override keeps its
 /// own), once the plugin loads where it already is, or after the others. The new
 /// references are numbered on from the last new record.
+///
+/// A record with a fixed `id` takes it; the others take the next object IDs no record of
+/// the input fixes. A named override not yet resolved ([`resolve_bases`]) gives 0.
 pub fn new_record_load_ids(lo: &LoadOrder, plugin: &NewPlugin) -> Vec<u32> {
-    let (_, n_masters, mut next) = numbering(lo, plugin);
-    plugin
-        .records
-        .iter()
-        .map(|r| match r.base {
-            RecordBase::Override(id) => id,
-            RecordBase::New | RecordBase::Template(_) => {
+    let (_, n_masters, first) = numbering(lo, plugin);
+    assign(plugin, first).0.into_iter().map(|id| id.map_or(0, |(own, low)| if own { ((n_masters as u32) << 24) | low } else { low })).collect()
+}
+
+/// Each record's ID: `(true, object ID)` for one of the plugin's own, `(false, load-order
+/// FormID)` for an override, `None` for a named override not yet resolved; and the first
+/// object ID left after them (the header's next object ID).
+fn assign(plugin: &NewPlugin, first: u32) -> (Vec<Option<(bool, u32)>>, u32) {
+    let fixed: BTreeSet<u32> = plugin.records.iter().filter(|r| !r.base.is_override()).filter_map(|r| r.id).collect();
+    let mut next = first;
+    let mut ids = Vec::with_capacity(plugin.records.len());
+    for r in &plugin.records {
+        ids.push(match (&r.base, r.id) {
+            (RecordBase::Override(id), _) => Some((false, *id)),
+            (RecordBase::OverrideNamed(_), _) => None,
+            (_, Some(id)) => Some((true, id)),
+            _ => {
+                while fixed.contains(&next) {
+                    next += 1;
+                }
                 next += 1;
-                ((n_masters as u32) << 24) | (next - 1)
+                Some((true, next - 1))
             }
+        });
+    }
+    let after = fixed.iter().next_back().map_or(next, |&m| next.max(m + 1));
+    (ids, after)
+}
+
+/// Replace `"@EditorID"` bases (named overrides and templates) with the FormID of the
+/// load order's winning record of that Editor ID (any case). A record that only a later
+/// plugin's override names keeps the FormID it was first given.
+pub fn resolve_bases(lo: &LoadOrder, records: &mut [NewRecord]) -> Result<(), String> {
+    let wanted: BTreeSet<String> = records
+        .iter()
+        .filter_map(|r| match &r.base {
+            RecordBase::OverrideNamed(n) | RecordBase::TemplateNamed(n) => Some(n.to_ascii_lowercase()),
+            _ => None,
         })
-        .collect()
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let mut found: HashMap<String, u32> = HashMap::new();
+    for (pi, recs) in lo.records.iter().enumerate() {
+        for r in recs {
+            if NOT_BASE.contains(&&r.header.sig) {
+                continue;
+            }
+            let Ok(subs) = r.subrecords() else { continue };
+            let Some(e) = subs.iter().find(|s| &s.sig == b"EDID") else { continue };
+            let name = String::from_utf8_lossy(e.data.split(|b| *b == 0).next().unwrap_or(&[])).to_ascii_lowercase();
+            if wanted.contains(&name) {
+                if let Some(g) = lo.to_global(pi, r.header.form_id) {
+                    found.insert(name, g);
+                }
+            }
+        }
+    }
+    for r in records.iter_mut() {
+        let (n, over) = match &r.base {
+            RecordBase::OverrideNamed(n) => (n.clone(), true),
+            RecordBase::TemplateNamed(n) => (n.clone(), false),
+            _ => continue,
+        };
+        let g = *found.get(&n.to_ascii_lowercase()).ok_or_else(|| format!("no record in the load order has the Editor ID {n:?}"))?;
+        r.base = if over { RecordBase::Override(g) } else { RecordBase::Template(g) };
+    }
+    Ok(())
 }
 
 /// Merge `patch` into `old`: objects field by field, anything else replaced.
@@ -346,6 +406,7 @@ impl Writer<'_, '_> {
         // The record started from: its plugin and subrecords (as they are, and copied).
         let (sig, flags, version, start) = match n.base {
             RecordBase::New => (n.sig.ok_or("a new record needs its sig")?, 0, form_version, None),
+            RecordBase::OverrideNamed(ref e) | RecordBase::TemplateNamed(ref e) => return Err(format!("@{e} is not resolved (edit::resolve_bases)")),
             RecordBase::Override(g) | RecordBase::Template(g) => {
                 let d = *self.lo.index.get(&g).and_then(|v| v.last()).ok_or_else(|| format!("{g:08X} is not in the load order"))?;
                 let r = self.lo.records[d.plugin as usize][d.ordinal as usize];
@@ -637,14 +698,14 @@ fn write_with(lo: &LoadOrder, schema: &Schema, plugin: &NewPlugin, edits: &[Plac
             }
         }
     }
-    let mut next = first_id;
+    let (_, mut next) = assign(plugin, first_id);
+    if plugin.records.iter().any(|r| !r.base.is_override()) && next - 1 > 0x00FF_FFFF {
+        return Err("the plugin has no object IDs left".into());
+    }
     let mut record_ids = Vec::with_capacity(plugin.records.len());
     for (r, &global) in plugin.records.iter().zip(&record_load_ids) {
-        if !matches!(r.base, RecordBase::Override(_)) {
-            if next > 0x00FF_FFFF {
-                return Err("the plugin has no object IDs left".into());
-            }
-            next += 1;
+        if let RecordBase::OverrideNamed(n) = &r.base {
+            return Err(format!("@{n} is not resolved (edit::resolve_bases)"));
         }
         let form_id = w.new_local(global)?;
         if record_ids.contains(&form_id) {
@@ -924,7 +985,10 @@ mod tests {
     }
 
     /// Every record of `p` with its subrecords decoded: (sig, FormID, flags, [(sub, value)]).
-    fn read_back(p: &Plugin, s: &Schema) -> Vec<(String, u32, u32, Vec<(String, serde_json::Value)>)> {
+    /// A record read back: (sig, FormID, flags, [(sub, value)]).
+    type Back = (String, u32, u32, Vec<(String, serde_json::Value)>);
+
+    fn read_back(p: &Plugin, s: &Schema) -> Vec<Back> {
         let mut out = Vec::new();
         visit_records(&p.nodes[1..], &mut |r, stack| {
             assert_eq!(stack.len(), 1, "a base record sits in its top group");
@@ -1043,6 +1107,45 @@ mod tests {
         all.push(p);
         let lo2 = LoadOrder::new(&all).unwrap();
         assert_eq!(lo2.winner(0x0C00).unwrap().0.name, "FalloutRP.esp");
+    }
+
+    #[test]
+    fn fixed_object_ids_stay_put_and_named_bases_resolve() {
+        let ps = base_plugins();
+        let lo = LoadOrder::new(&ps).unwrap();
+        let s = fnv_schema();
+        let mut recs = records(serde_json::json!([
+            {"sig": "MISC", "subrecords": [{"sig": "EDID", "value": "RPFree"}, {"sig": "DATA", "value": {"value": 1, "weight": 0.1}}]},
+            {"sig": "MISC", "id": "0x000800", "subrecords": [{"sig": "EDID", "value": "RPOreCopper"}, {"sig": "DATA", "value": {"value": 4, "weight": 0.5}}]},
+            // From the master's can and pipe by Editor ID, any case: no FormID needed.
+            {"template": "@basecan", "id": "0x000900", "subrecords": [{"sig": "EDID", "value": "RPIngot"}]},
+            {"override": "@BasePipe", "subrecords": [{"sig": "DATA", "value": {"base_damage": 30}}]},
+            {"sig": "MISC", "subrecords": [{"sig": "EDID", "value": "RPFree2"}, {"sig": "DATA", "value": {"value": 1, "weight": 0.1}}]}
+        ]));
+        let np = NewPlugin { name: "FalloutRP.esp".into(), records: recs.clone(), ..Default::default() };
+        // Unresolved names are refused by the writer.
+        assert!(write_plugin(&lo, &s, &np, &[], &[]).unwrap_err().contains("not resolved"));
+        resolve_bases(&lo, &mut recs).unwrap();
+        assert_eq!(recs[2].base, RecordBase::Template(0x0A00));
+        assert_eq!(recs[3].base, RecordBase::Override(0x0C00));
+        let np = NewPlugin { name: "FalloutRP.esp".into(), records: recs, ..Default::default() };
+        // Free records skip the fixed 0x800; the overridden pipe keeps its own FormID.
+        assert_eq!(new_record_load_ids(&lo, &np), [0x0200_0801, 0x0200_0800, 0x0200_0900, 0x0000_0C00, 0x0200_0802]);
+        let out = write_plugin(&lo, &s, &np, &[], &[]).unwrap();
+        assert_eq!(out.record_load_ids, [0x0200_0801, 0x0200_0800, 0x0200_0900, 0x0000_0C00, 0x0200_0802]);
+        let p = Plugin::parse(&out.bytes, "FalloutRP.esp".into()).unwrap();
+        // The header's next object ID is past the highest fixed one.
+        assert_eq!(p.header.next_object_id, 0x901);
+        let back = read_back(&p, &s);
+        let ingot = back.iter().find(|r| r.3.first().is_some_and(|x| x.1 == "RPIngot")).unwrap();
+        // The template copied the can's model and value.
+        assert!(ingot.3.iter().any(|x| x.0 == "MODL" && x.1 == "clutter\\can.nif"));
+        // A name nobody has is refused.
+        let mut bad = records(serde_json::json!([{"template": "@NoSuchThing", "subrecords": [{"sig": "EDID", "value": "RPX"}]}]));
+        assert!(resolve_bases(&lo, &mut bad).unwrap_err().contains("NoSuchThing"));
+        // Two records fixing one ID are refused.
+        let twice = NewPlugin { name: "FalloutRP.esp".into(), records: records(serde_json::json!([{"sig": "MISC", "id": "0x900"}, {"sig": "MISC", "id": "0x900"}])), ..Default::default() };
+        assert!(write_plugin(&lo, &s, &twice, &[], &[]).unwrap_err().contains("twice"));
     }
 
     #[test]

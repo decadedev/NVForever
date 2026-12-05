@@ -6,12 +6,19 @@
 //!
 //! FormIDs in the input are **load-order** FormIDs (hex strings, as `fnvtool esm decode`
 //! and the console print them), or `"@EditorID"` for a record the same input adds or
-//! overrides. The writer renumbers them to the new file's masters.
+//! overrides. The writer renumbers them to the new file's masters. An override or a
+//! template may also name the record it starts from as `"@EditorID"`: the load order's
+//! winning record of that Editor ID ([`crate::edit::resolve_bases`]), so an input can be
+//! written without knowing the masters' FormIDs.
+//!
+//! A new record may fix its own object ID (`"id": "0x000900"`, the low 24 bits of its
+//! FormID): FormIDs that other data (a server's content files) keeps then stay the same
+//! when records are added, removed or reordered.
 
 use serde_json::Value;
 
 /// What a [`NewRecord`] starts from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordBase {
     /// A new record with a new FormID in the plugin's own index, holding only the
     /// subrecords given, in the order given.
@@ -22,6 +29,18 @@ pub enum RecordBase {
     /// A new record (new FormID) that starts as a copy of this load-order FormID's winning
     /// record, with the given subrecords applied.
     Template(u32),
+    /// [`RecordBase::Override`] of the load order's winning record of this Editor ID, until
+    /// [`crate::edit::resolve_bases`] finds its FormID.
+    OverrideNamed(String),
+    /// [`RecordBase::Template`] of the load order's winning record of this Editor ID.
+    TemplateNamed(String),
+}
+
+impl RecordBase {
+    /// An override (named or not): it keeps the FormID of the record it overrides.
+    pub fn is_override(&self) -> bool {
+        matches!(self, RecordBase::Override(_) | RecordBase::OverrideNamed(_))
+    }
 }
 
 /// The record header's flags field.
@@ -62,6 +81,9 @@ pub struct NewRecord {
     /// the record started from, and a different one given here is refused.
     pub sig: Option<[u8; 4]>,
     pub base: RecordBase,
+    /// A fixed object ID (the low 24 bits, 0x800 and up) for a new record or a template;
+    /// `None`: the next free one.
+    pub id: Option<u32>,
     /// `None`: 0 for a new record, the old record's flags otherwise.
     pub flags: Option<HeaderFlags>,
     /// Start from no subrecords even for an override or a template: the given list is the
@@ -78,7 +100,7 @@ impl NewRecord {
     /// The Editor ID given in this record's subrecords, by which `"@Name"` finds it.
     pub fn edid(&self) -> Option<&str> {
         self.subrecords.iter().find_map(|s| match s {
-            SubEdit::Value { sig, value, .. } if sig == b"EDID" => value.as_str(),
+            SubEdit::Value { sig: [b'E', b'D', b'I', b'D'], value, .. } => value.as_str(),
             _ => None,
         })
     }
@@ -139,7 +161,17 @@ fn floats3(v: Option<&Value>, ctx: &str) -> Result<[f32; 3], String> {
     Ok(out)
 }
 
-const RECORD_KEYS: &[&str] = &["sig", "override", "template", "flags", "replace", "subrecords"];
+const RECORD_KEYS: &[&str] = &["sig", "id", "override", "template", "flags", "replace", "subrecords"];
+
+/// A record a base names: `"@EditorID"` or a load-order FormID.
+fn base_of(v: &Value, ctx: &str, named: fn(String) -> RecordBase, id: fn(u32) -> RecordBase) -> Result<RecordBase, String> {
+    let s = v.as_str().ok_or_else(|| format!("{ctx}: a FormID is a hex string or \"@EditorID\""))?;
+    match s.strip_prefix('@') {
+        Some("") => Err(format!("{ctx}: \"@\" needs an Editor ID")),
+        Some(n) => Ok(named(n.to_string())),
+        None => Ok(id(formid_of(v, ctx)?)),
+    }
+}
 const SUB_KEYS: &[&str] = &["sig", "value", "hex", "remove", "merge"];
 
 fn sub_edit(v: &Value, ctx: &str) -> Result<SubEdit, String> {
@@ -178,13 +210,24 @@ pub fn parse_record(v: &Value, ctx: &str) -> Result<NewRecord, String> {
     let sig = o.get("sig").map(|s| sig_of(s, ctx)).transpose()?;
     let base = match (o.get("override"), o.get("template")) {
         (Some(_), Some(_)) => return Err(format!("{ctx}: override and template together")),
-        (Some(f), None) => RecordBase::Override(formid_of(f, ctx)?),
-        (None, Some(f)) => RecordBase::Template(formid_of(f, ctx)?),
+        (Some(f), None) => base_of(f, ctx, RecordBase::OverrideNamed, RecordBase::Override)?,
+        (None, Some(f)) => base_of(f, ctx, RecordBase::TemplateNamed, RecordBase::Template)?,
         (None, None) => RecordBase::New,
     };
     if base == RecordBase::New && sig.is_none() {
         return Err(format!("{ctx}: a new record needs its sig"));
     }
+    let id = match o.get("id") {
+        None => None,
+        Some(_) if base.is_override() => return Err(format!("{ctx}: an override keeps the FormID it overrides; id is for new records")),
+        Some(v) => {
+            let n = formid_of(v, ctx)?;
+            if !(crate::edit::FIRST_OBJECT_ID..=0x00FF_FFFF).contains(&n) {
+                return Err(format!("{ctx}: id {n:#x} is not an object ID (0x800 to 0xFFFFFF)"));
+            }
+            Some(n)
+        }
+    };
     let flags = match o.get("flags") {
         None => None,
         Some(Value::Array(a)) => Some(HeaderFlags::Names(a.iter().map(|n| n.as_str().map(str::to_string).ok_or_else(|| format!("{ctx}: flag names are strings"))).collect::<Result<_, _>>()?)),
@@ -198,7 +241,7 @@ pub fn parse_record(v: &Value, ctx: &str) -> Result<NewRecord, String> {
         None => Vec::new(),
         Some(s) => s.as_array().ok_or_else(|| format!("{ctx}: subrecords is a list"))?.iter().enumerate().map(|(i, s)| sub_edit(s, &format!("{ctx} subrecord {i}"))).collect::<Result<_, _>>()?,
     };
-    Ok(NewRecord { sig, base, flags, replace, subrecords: subs })
+    Ok(NewRecord { sig, base, id, flags, replace, subrecords: subs })
 }
 
 /// A whole `fnv.records/1` file.
@@ -264,5 +307,26 @@ mod tests {
         assert!(bad(json!({"format": FORMAT, "records": [{"sig": "MISC", "subrecords": [{"sig": "EDID"}]}]})).contains("exactly one"));
         assert!(bad(json!({"format": FORMAT, "records": [{"sig": "MISC", "colour": 1}]})).contains("unknown key"));
         assert!(bad(json!({"format": FORMAT, "records": [{"override": "0x1", "template": "0x2"}]})).contains("together"));
+        assert!(bad(json!({"format": FORMAT, "records": [{"override": "0x1", "id": "0x900"}]})).contains("keeps the FormID"));
+        assert!(bad(json!({"format": FORMAT, "records": [{"sig": "MISC", "id": "0x7FF"}]})).contains("not an object ID"));
+        assert!(bad(json!({"format": FORMAT, "records": [{"sig": "MISC", "id": "0x1000000"}]})).contains("not an object ID"));
+        assert!(bad(json!({"format": FORMAT, "records": [{"template": "@"}]})).contains("needs an Editor ID"));
+    }
+
+    #[test]
+    fn fixed_ids_and_named_bases() {
+        let f = parse_records_file(&json!({
+            "format": FORMAT,
+            "records": [
+                {"sig": "MISC", "id": "0x000900", "subrecords": [{"sig": "EDID", "value": "RPOre"}]},
+                {"template": "@WeapSledgehammer", "id": "0xA00"},
+                {"override": "@Stimpak"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!((f.records[0].base.clone(), f.records[0].id), (RecordBase::New, Some(0x900)));
+        assert_eq!((f.records[1].base.clone(), f.records[1].id), (RecordBase::TemplateNamed("WeapSledgehammer".into()), Some(0xA00)));
+        assert_eq!(f.records[2].base, RecordBase::OverrideNamed("Stimpak".into()));
+        assert!(f.records[2].base.is_override() && !f.records[1].base.is_override());
     }
 }

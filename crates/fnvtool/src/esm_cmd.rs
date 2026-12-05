@@ -441,7 +441,9 @@ fn write_records(paths: &[std::path::PathBuf], schema: &Schema, records: &Path, 
     let plugins: Vec<Plugin> = paths.iter().map(Plugin::open).collect::<Result<_, _>>()?;
     let lo = LoadOrder::new(&plugins)?;
     let name = out.file_name().context("no file name")?.to_string_lossy().into_owned();
-    let np = NewPlugin { name: name.clone(), author: file.author, description: file.description, records: file.records };
+    let mut recs = file.records;
+    fnv_esm::edit::resolve_bases(&lo, &mut recs).map_err(|e| anyhow::anyhow!("{}: {e}", records.display()))?;
+    let np = NewPlugin { name: name.clone(), author: file.author, description: file.description, records: recs };
     let ids = new_record_load_ids(&lo, &np);
     let by_edid: std::collections::HashMap<String, u32> = np.records.iter().zip(&ids).filter_map(|(r, &id)| Some((r.edid()?.to_ascii_lowercase(), id))).collect();
     let mut refs = Vec::with_capacity(file.refs.len());
