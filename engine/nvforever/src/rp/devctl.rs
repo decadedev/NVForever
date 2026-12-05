@@ -279,7 +279,10 @@ fn serve(
             let mut f = fnv_phys::Filter::default();
             f.exclude_layers.insert(fnv_phys::layers::TRIGGER);
             let hit = ph.ray([x as f32, y as f32, from], [0.0, 0.0, -1.0], 60000.0, f);
-            json!({ "id": id, "ok": hit.is_some(), "z": hit.as_ref().map(|h| h.point[2]), "hit": hit.map(|h| hit_json(&h, sim.as_deref(), index.as_deref())), "error": "nothing below (cell not loaded?)" })
+            match hit {
+                Some(h) => json!({ "id": id, "ok": true, "z": h.point[2], "hit": hit_json(&h, sim.as_deref(), index.as_deref()) }),
+                None => json!({ "id": id, "ok": false, "z": null, "hit": null, "error": "nothing below (cell not loaded?)" }),
+            }
         }
         "nearby" => {
             let Some(p) = player.as_deref() else {
@@ -315,7 +318,10 @@ fn serve(
         "objects" => match world.as_deref() {
             Some(w) => json!({ "id": id, "ok": true, "strikes_sent": w.strikes_sent, "objects": w.objs.values().map(|o| json!({
                 "key": o.key, "name": o.name, "base": format!("{:08X}", o.base), "pos": o.pos, "state": o.state, "verb": o.verb,
-                "ref": w.placed.get(&o.key).map(|r| format!("{r:08X}")),
+                "ref": w.placed.get(&o.key).filter(|&&r| r != 0).map(|r| format!("{r:08X}")),
+                "scale": o.scale,
+                "applied_scale": w.placed.get(&o.key).filter(|&&r| r != 0)
+                    .and_then(|&r| sim.as_deref().map(|sim| sim.ref_scale(r))),
             })).collect::<Vec<_>>() }),
             None => json!({ "id": id, "ok": false, "error": "no RP world" }),
         },
