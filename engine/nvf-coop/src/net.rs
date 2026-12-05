@@ -102,6 +102,11 @@ pub const SEND_HZ: u32 = 20;
 pub const LOST_AFTER: Duration = Duration::from_secs(4);
 /// A lost peer that has not come back after this long is dropped, and a guest stops trying.
 pub const GRACE: Duration = Duration::from_secs(120);
+/// A guest the host welcomed that has sent nothing since (no state, ping or reliable
+/// frame) is dropped after this long, not after [`GRACE`]: one that left as its slot
+/// opened would otherwise hold that slot for [`GRACE`] (a welcomed guest speaks
+/// [`SEND_HZ`] times a second, and says Hello again while it has no answer).
+pub const JOIN_GRACE: Duration = Duration::from_secs(10);
 /// How often a guest sends Hello while it has no answer.
 const HELLO_EVERY: Duration = Duration::from_millis(500);
 /// The network thread's tick.
@@ -781,6 +786,9 @@ struct Peer {
     addr: Option<SocketAddr>,
     token: u64,
     last_heard: Instant,
+    /// The host's: whether this guest has spoken since it was welcomed (a state, ping or
+    /// reliable frame); until then it is dropped after [`JOIN_GRACE`].
+    spoke: bool,
     last_seq: Option<u32>,
     lost: bool,
     look: Option<Vec<u8>>,
@@ -805,7 +813,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: 0, close: crate::interest::ALL }
+        Self { id, addr: None, token: 0, last_heard: now, spoke: false, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), last_state: None, sees: 0, close: crate::interest::ALL }
     }
 
     /// Keep `look`; whether it is new.
@@ -1731,6 +1739,7 @@ impl Session {
                     return;
                 };
                 p.last_heard = now;
+                p.spoke = true;
                 let id = p.id;
                 let back = std::mem::take(&mut p.lost);
                 let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
@@ -1755,6 +1764,7 @@ impl Session {
                     return;
                 };
                 p.last_heard = now;
+                p.spoke = true;
                 let id = p.id;
                 if std::mem::take(&mut p.lost) {
                     self.push_event(Event::Back(id));
@@ -1791,6 +1801,7 @@ impl Session {
                     return;
                 }
                 p.last_heard = now;
+                p.spoke = true;
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
                     // Each item passes the host's rules for its kind before the game has it.
@@ -2138,13 +2149,15 @@ impl Session {
         }
     }
 
-    /// Quiet peers become lost, and lost ones past [`GRACE`] are dropped.
+    /// Quiet peers become lost, and lost ones past [`GRACE`] are dropped (a host's guest
+    /// that never spoke after its Welcome, past [`JOIN_GRACE`]).
     fn check_peers(&mut self, now: Instant) {
+        let host = self.is_host();
         let mut gone = Vec::new();
         let mut lost = Vec::new();
         for p in &mut self.peers {
             let silent = now.saturating_duration_since(p.last_heard);
-            if silent >= GRACE {
+            if silent >= GRACE || (host && !p.spoke && silent >= JOIN_GRACE) {
                 gone.push(p.id);
             } else if !p.lost && silent >= LOST_AFTER {
                 p.lost = true;
@@ -3799,6 +3812,33 @@ mod tests {
         other.send_to(&encode(&Msg::Hello { token: 99, lobby: 0, proof: secret().hello(), name: "B".into() }), addr(1)).unwrap();
         host.tick(clock + Duration::from_millis(10));
         assert_eq!(host.peers.len(), 2);
+    }
+
+    /// A guest that leaves as its slot opens (welcomed, never heard from again) gives the
+    /// slot back after JOIN_GRACE, not GRACE; one that spoke keeps its slot while lost.
+    #[test]
+    fn a_guest_that_never_speaks_after_its_welcome_frees_its_slot() {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let raw = hub.endpoint(addr(2));
+        let mut clock = Instant::now();
+        raw.send_to(&encode(&Msg::Hello { token: 7, lobby: 0, proof: secret().hello(), name: "A".into() }), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert_eq!(host.peers.len(), 1);
+        clock += JOIN_GRACE - Duration::from_secs(1);
+        host.tick(clock);
+        assert_eq!(host.peers.len(), 1);
+        clock += Duration::from_secs(2);
+        host.tick(clock);
+        assert!(host.peers.is_empty());
+        assert!(host.take_events().contains(&Event::Left(1)));
+
+        let (_hub, mut host, _a, mut clock) = host_with_raw_guest();
+        clock += JOIN_GRACE + Duration::from_secs(1);
+        host.tick(clock);
+        assert_eq!(host.peers.len(), 1);
+        assert!(host.peers[0].lost);
     }
 
     /// A guest's token is honoured only with the lobby's secret: a stranger holding a
