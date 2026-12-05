@@ -54,7 +54,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_perk, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, more_flag, revive_perk, LightLook, Msg, Place, PlayerId, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -256,7 +256,7 @@ pub struct LastState {
 /// What a [`Rule`] judges by.
 pub struct Ctx<'a> {
     /// The guest that sent it (by its address; None: an address the host does not know).
-    pub from_id: Option<u8>,
+    pub from_id: Option<PlayerId>,
     pub kind: Kind,
     pub now: Instant,
     /// The guest's last accepted state ([`Guard::last_state`]).
@@ -284,7 +284,7 @@ pub struct Stats {
     /// Form fields cleared from states that were kept.
     pub forms_cleared: u64,
     /// Bad messages per guest ([`Guard::bad`]).
-    pub bad: Vec<(u8, u64)>,
+    pub bad: Vec<(PlayerId, u64)>,
 }
 
 struct Bucket {
@@ -309,14 +309,14 @@ struct Jump {
 pub struct Guard {
     buckets: HashMap<(SocketAddr, Kind), Bucket>,
     /// Reliable items' buckets, per guest and item kind.
-    item_buckets: HashMap<(u8, Kind), Bucket>,
+    item_buckets: HashMap<(PlayerId, Kind), Bucket>,
     rates: HashMap<Kind, Option<Rate>>,
-    tracks: HashMap<u8, Track>,
+    tracks: HashMap<PlayerId, Track>,
     rules: HashMap<Kind, Vec<Box<dyn Rule>>>,
     forms: Option<Arc<dyn FormCheck>>,
     dropped: BTreeMap<(Kind, Reason), u64>,
     forms_cleared: u64,
-    bad: HashMap<u8, u64>,
+    bad: HashMap<PlayerId, u64>,
 }
 
 impl Guard {
@@ -344,38 +344,38 @@ impl Guard {
     }
 
     pub fn stats(&self) -> Stats {
-        let mut bad: Vec<(u8, u64)> = self.bad.iter().map(|(id, n)| (*id, *n)).collect();
+        let mut bad: Vec<(PlayerId, u64)> = self.bad.iter().map(|(id, n)| (*id, *n)).collect();
         bad.sort_unstable();
         Stats { dropped: self.dropped.iter().map(|(&(k, r), &n)| (k, r, n)).collect(), forms_cleared: self.forms_cleared, bad }
     }
 
     /// Guest `id`'s bad messages so far: dropped by a check other than the rate, or not
     /// parsing.
-    pub fn bad(&self, id: u8) -> u64 {
+    pub fn bad(&self, id: PlayerId) -> u64 {
         self.bad.get(&id).copied().unwrap_or(0)
     }
 
     /// Guest `id`'s last accepted state.
-    pub fn last_state(&self, id: u8) -> Option<LastState> {
+    pub fn last_state(&self, id: PlayerId) -> Option<LastState> {
         self.tracks.get(&id).map(|t| t.last)
     }
 
     /// Guest `id` starts again (a Hello): its next state is taken wherever it is, and
     /// its reliable items' buckets are full again (its stream starts again too).
-    pub fn forget(&mut self, id: u8) {
+    pub fn forget(&mut self, id: PlayerId) {
         self.tracks.remove(&id);
         self.item_buckets.retain(|(g, _), _| *g != id);
     }
 
     /// Guest `id` left (or a new guest takes its slot): everything kept of it goes.
-    pub fn drop_guest(&mut self, id: u8) {
+    pub fn drop_guest(&mut self, id: PlayerId) {
         self.forget(id);
         self.bad.remove(&id);
     }
 
     /// Count a drop of `kind` for `reason`, against guest `from_id` unless it is the rate or
     /// an unknown reference.
-    pub fn note(&mut self, kind: Kind, reason: Reason, from_id: Option<u8>) {
+    pub fn note(&mut self, kind: Kind, reason: Reason, from_id: Option<PlayerId>) {
         *self.dropped.entry((kind, reason)).or_default() += 1;
         if let (Some(id), false) = (from_id, matches!(reason, Reason::Rate | Reason::Unknown)) {
             self.note_bad(id);
@@ -383,14 +383,14 @@ impl Guard {
     }
 
     /// Count a bad message against guest `id` (one that did not parse, say).
-    pub fn note_bad(&mut self, id: u8) {
+    pub fn note_bad(&mut self, id: PlayerId) {
         *self.bad.entry(id).or_default() += 1;
     }
 
     /// Check a guest's message from `from`, sent by guest `peer` (the guest that address
     /// belongs to; None: an address the host does not know yet), at `now`. Accept: act
     /// on it, as it may have been cleaned (a name, a state's forms).
-    pub(crate) fn check(&mut self, from: SocketAddr, peer: Option<u8>, msg: &mut Msg, now: Instant) -> Verdict {
+    pub(crate) fn check(&mut self, from: SocketAddr, peer: Option<PlayerId>, msg: &mut Msg, now: Instant) -> Verdict {
         let kind = msg.kind();
         let verdict = match self.judge(from, peer, msg, now) {
             Err(reason) => Verdict::Drop(reason),
@@ -411,7 +411,7 @@ impl Guard {
 
     /// The hook a layer above's checks run in: the rules registered for `kind`, on a
     /// message or item from guest `from_id`. Drops are counted.
-    pub fn admit(&mut self, from_id: Option<u8>, kind: Kind, subject: &Subject, now: Instant) -> Verdict {
+    pub fn admit(&mut self, from_id: Option<PlayerId>, kind: Kind, subject: &Subject, now: Instant) -> Verdict {
         let v = self.run_rules(from_id, kind, subject, now);
         if let Verdict::Drop(reason) = v {
             self.note(kind, reason, from_id);
@@ -421,7 +421,7 @@ impl Guard {
 
     /// [`Guard::admit`] for an item of guest `id`'s reliable stream, by its kind, after
     /// the guest's rate for that kind (if it has one).
-    pub fn admit_item(&mut self, id: u8, item: &[u8], now: Instant) -> Verdict {
+    pub fn admit_item(&mut self, id: PlayerId, item: &[u8], now: Instant) -> Verdict {
         // An empty item has no kind, and a kind past the last is none the host knows: both
         // are refused before any rule sees them.
         let first = item.first().copied();
@@ -440,14 +440,14 @@ impl Guard {
         self.admit(Some(id), kind, &Subject::Item(item), now)
     }
 
-    fn run_rules(&self, from_id: Option<u8>, kind: Kind, subject: &Subject, now: Instant) -> Verdict {
+    fn run_rules(&self, from_id: Option<PlayerId>, kind: Kind, subject: &Subject, now: Instant) -> Verdict {
         let Some(rules) = self.rules.get(&kind) else { return Verdict::Accept };
         let ctx = Ctx { from_id, kind, now, last: from_id.and_then(|id| self.last_state(id)), forms: self.forms.as_deref() };
         rules.iter().map(|r| r.check(&ctx, subject)).find(|v| *v != Verdict::Accept).unwrap_or(Verdict::Accept)
     }
 
     /// The built-in checks; for a state that passes, what becomes the guest's last.
-    fn judge(&mut self, from: SocketAddr, peer: Option<u8>, msg: &mut Msg, now: Instant) -> Result<Option<LastState>, Reason> {
+    fn judge(&mut self, from: SocketAddr, peer: Option<PlayerId>, msg: &mut Msg, now: Instant) -> Result<Option<LastState>, Reason> {
         if !self.within_rate(from, msg.kind(), now) {
             return Err(Reason::Rate);
         }
@@ -520,7 +520,7 @@ impl Guard {
 
     /// Whether guest `id`'s feet could have got here from its last accepted state; the
     /// state to keep as its last if every check takes it.
-    fn movement(&mut self, id: u8, s: &PlayerState, now: Instant) -> Result<LastState, Reason> {
+    fn movement(&mut self, id: PlayerId, s: &PlayerState, now: Instant) -> Result<LastState, Reason> {
         let take = LastState { place: s.place, feet: s.feet, weapon: s.weapon, weapon_before: None, at: now };
         let Some(t) = self.tracks.get_mut(&id) else { return Ok(take) };
         let before = if t.last.weapon != s.weapon { Some((t.last.weapon, now)) } else { t.last.weapon_before };

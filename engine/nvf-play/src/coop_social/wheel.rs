@@ -28,7 +28,7 @@ pub fn slice_at(p: Vec2) -> usize {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Wheel {
     /// The player the wheel is for.
-    pub with: u8,
+    pub with: u16,
     pub name: String,
     pub picked: usize,
     pointer: Vec2,
@@ -52,7 +52,7 @@ pub enum Step {
 }
 
 impl Wheel {
-    pub fn new(with: u8, name: String) -> Wheel {
+    pub fn new(with: u16, name: String) -> Wheel {
         Wheel { with, name, picked: 0, pointer: Vec2::ZERO, refusals: Default::default() }
     }
 

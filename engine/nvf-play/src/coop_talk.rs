@@ -61,7 +61,7 @@ pub struct TalkGuard {
     /// The setting: players may kill an NPC in a conversation.
     pub players_may_kill: bool,
     /// What each other player talks to, and when it was last heard.
-    heard: HashMap<u8, (u32, f32)>,
+    heard: HashMap<u16, (u32, f32)>,
     /// What this game last told, and when.
     told: (u32, f32),
     /// The actors the other players talk to, with the name of the player talking
@@ -104,7 +104,7 @@ impl Plugin for CoopTalkPlugin {
 }
 
 /// The set a game gives its scripts: its own talk and the others' still fresh.
-fn talking(own: u32, heard: &HashMap<u8, (u32, f32)>, now: f32) -> BTreeSet<FormId> {
+fn talking(own: u32, heard: &HashMap<u16, (u32, f32)>, now: f32) -> BTreeSet<FormId> {
     heard.values().filter(|(_, at)| now - at < STALE).map(|(a, _)| *a).chain([own]).filter(|a| *a != 0).map(FormId).collect()
 }
 
@@ -197,8 +197,8 @@ mod tests {
     #[test]
     fn the_set_is_this_players_talk_and_the_others_still_fresh() {
         let mut heard = HashMap::new();
-        heard.insert(1u8, (0x0010_4E85, 10.0));
-        heard.insert(2u8, (0x0010_4C79, 5.0));
+        heard.insert(1u16, (0x0010_4E85, 10.0));
+        heard.insert(2u16, (0x0010_4C79, 5.0));
         // Player 2's was last heard 5.5 s ago: forgotten.
         assert_eq!(talking(0x0010_4C80, &heard, 10.5), [FormId(0x0010_4C80), FormId(0x0010_4E85)].into_iter().collect());
         assert!(talking(0, &HashMap::new(), 1.0).is_empty());

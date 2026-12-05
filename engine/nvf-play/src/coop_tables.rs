@@ -34,14 +34,14 @@ pub struct Tables {
     /// A co-op session is on.
     pub on: bool,
     /// This player's id in it.
-    pub me: Option<u8>,
+    pub me: Option<u16>,
     /// This game hosts the session.
     pub host: bool,
-    pub names: HashMap<u8, String>,
+    pub names: HashMap<u16, String>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.
-    pub actions_in: Vec<(u8, u32, u8, Vec<u8>)>,
+    pub actions_in: Vec<(u16, u32, u8, Vec<u8>)>,
 }
 
 impl Tables {
@@ -61,7 +61,7 @@ impl Tables {
     }
 
     /// The actions of `game` heard since the last call: from, table, blob.
-    pub fn take_actions(&mut self, game: u8) -> Vec<(u8, u32, Vec<u8>)> {
+    pub fn take_actions(&mut self, game: u8) -> Vec<(u16, u32, Vec<u8>)> {
         let mut out = Vec::new();
         self.actions_in.retain(|(from, table, g, blob)| {
             if *g == game {
@@ -74,7 +74,7 @@ impl Tables {
         out
     }
 
-    pub fn name(&self, player: u8) -> String {
+    pub fn name(&self, player: u16) -> String {
         self.names.get(&player).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| if player == 0 { tr("Host").into() } else { trf("Player {n}", &[("n", &player)]) })
     }
 }

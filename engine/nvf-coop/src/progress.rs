@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::guard::{Ctx, Kind, Rate, Reason, Rule, Subject, Verdict};
+use crate::net::PlayerId;
 use crate::repl::Reader;
 use crate::story::{self, StoryEntry, StoryPager, StoryValue};
 
@@ -466,7 +467,7 @@ pub fn decode(item: &[u8]) -> Option<Item> {
 
 /// A guest's side: one of this module's items heard from player `id`, taken only from the
 /// host (0).
-pub fn from_host(id: u8, item: &[u8]) -> Option<Item> {
+pub fn from_host(id: PlayerId, item: &[u8]) -> Option<Item> {
     if id != 0 {
         return None;
     }
@@ -478,18 +479,18 @@ pub fn from_host(id: u8, item: &[u8]) -> Option<Item> {
 #[derive(Default)]
 struct Checks {
     /// Each guest's character, from its first join choice while connected.
-    characters: HashMap<u8, u64>,
+    characters: HashMap<PlayerId, u64>,
     /// The stage offers each guest has open (quest, stage), oldest first.
-    offers: HashMap<u8, VecDeque<(u32, i32)>>,
+    offers: HashMap<PlayerId, VecDeque<(u32, i32)>>,
     /// Token buckets: (guest, kind) → (tokens, when last filled).
-    buckets: HashMap<(u8, u8), (f32, Instant)>,
+    buckets: HashMap<(PlayerId, u8), (f32, Instant)>,
     /// The questlines a join choice may sit out: rows of `fnv_game::coop_questlines::LINES`
     /// ([`HostChecks::set_lines`]; 0 until set, so any line sat out is refused).
     lines: u32,
 }
 
 impl Checks {
-    fn within(&mut self, id: u8, kind: u8, rate: Rate, now: Instant) -> bool {
+    fn within(&mut self, id: PlayerId, kind: u8, rate: Rate, now: Instant) -> bool {
         let b = self.buckets.entry((id, kind)).or_insert((rate.burst, now));
         b.0 = (b.0 + now.saturating_duration_since(b.1).as_secs_f32() * rate.per_sec).min(rate.burst);
         b.1 = now;
@@ -525,7 +526,7 @@ impl HostChecks {
     /// may answer it once.
     pub fn offered(&self, to: u8, quest: u32, stage: i32) {
         let mut c = self.lock();
-        for id in (1..8u8).filter(|id| to & (1 << id) != 0) {
+        for id in (1..8u16).filter(|id| to & (1 << id) != 0) {
             let open = c.offers.entry(id).or_default();
             if !open.contains(&(quest, stage)) {
                 if open.len() >= OFFERS_OPEN {
@@ -543,7 +544,7 @@ impl HostChecks {
     }
 
     /// Guest `id` left: its character and open offers go.
-    pub fn left(&self, id: u8) {
+    pub fn left(&self, id: PlayerId) {
         let mut c = self.lock();
         c.characters.remove(&id);
         c.offers.remove(&id);
@@ -551,11 +552,11 @@ impl HostChecks {
     }
 
     /// Guest `id`'s character, from its join choice.
-    pub fn character(&self, id: u8) -> Option<u64> {
+    pub fn character(&self, id: PlayerId) -> Option<u64> {
         self.lock().characters.get(&id).copied()
     }
 
-    fn judge(&self, id: u8, k: u8, item: &[u8], now: Instant) -> Verdict {
+    fn judge(&self, id: PlayerId, k: u8, item: &[u8], now: Instant) -> Verdict {
         let Some(Item::Progress(p)) = decode(item) else {
             // A host's kind, or one not in use, from a guest.
             if matches!(k, kind::SAVE | kind::JOINT_CHOICE | kind::STAGE_RESULT) {

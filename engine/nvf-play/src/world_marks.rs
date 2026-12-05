@@ -205,7 +205,7 @@ impl PingMsg {
 /// until when (real seconds).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ping {
-    pub from: u8,
+    pub from: u16,
     pub msg: PingMsg,
     pub label: String,
     pub at: f32,
@@ -220,7 +220,7 @@ pub struct Pings(pub Vec<Ping>);
 
 impl Pings {
     /// Take `from`'s ping, or away its last (`msg.clear`).
-    pub fn take(&mut self, from: u8, msg: PingMsg, label: String, now: f32) {
+    pub fn take(&mut self, from: u16, msg: PingMsg, label: String, now: f32) {
         self.0.retain(|p| p.from != from);
         if !msg.clear {
             self.0.push(Ping { from, msg, label, at: now, until: now + PING_SECONDS, sounded: false });
@@ -229,7 +229,7 @@ impl Pings {
 
     /// Whether a new ping at `pos` by `from` takes away its last instead
     /// ([`PING_UNDO_SECONDS`]).
-    pub fn undoes(&self, from: u8, pos: [f32; 3], now: f32) -> bool {
+    pub fn undoes(&self, from: u16, pos: [f32; 3], now: f32) -> bool {
         self.0.iter().any(|p| {
             p.from == from && now - p.at <= PING_UNDO_SECONDS && (0..3).map(|k| (p.msg.pos[k] - pos[k]).powi(2)).sum::<f32>() <= PING_UNDO_RANGE * PING_UNDO_RANGE
         })

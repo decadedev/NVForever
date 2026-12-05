@@ -27,7 +27,7 @@ use crate::PlaySet;
 /// Another player, as this game draws it ([`SocialMates`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Mate {
-    pub id: u8,
+    pub id: u16,
     pub name: String,
     /// Its stand-in's reference here (its actor's on the host).
     pub reference: u32,
@@ -47,7 +47,7 @@ pub struct Mate {
 #[derive(Resource, Default, Debug, Clone, PartialEq)]
 pub struct SocialMates {
     /// This player's id in the lobby (None: no lobby).
-    pub me: Option<u8>,
+    pub me: Option<u16>,
     /// This player is indoors.
     pub interior: bool,
     pub mates: Vec<Mate>,

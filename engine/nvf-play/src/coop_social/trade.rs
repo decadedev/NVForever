@@ -65,7 +65,7 @@ pub fn cost(each: u32, count: u16) -> Option<u32> {
 
 #[derive(Debug, Clone, Default)]
 pub struct Trade {
-    pub with: u8,
+    pub with: u16,
     pub nonce: u16,
     /// What the other carries, as last heard (item, count), and the pages coming in.
     pub stock: Vec<(u32, u16)>,
@@ -77,7 +77,7 @@ pub struct Trade {
 }
 
 impl Trade {
-    pub fn new(with: u8, nonce: u16) -> Trade {
+    pub fn new(with: u16, nonce: u16) -> Trade {
         Trade { with, nonce, ..Default::default() }
     }
 

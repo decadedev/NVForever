@@ -20,7 +20,7 @@ pub fn invite_line(name: &str, kind: Kind) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Invite {
     /// The other player.
-    pub with: u8,
+    pub with: u16,
     pub kind: Kind,
     pub nonce: u16,
     /// When it was sent or heard (real seconds).
@@ -31,13 +31,13 @@ pub struct Invite {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Settled {
     /// Both said yes: the session starts. `inviter`: this player asked.
-    Accepted { with: u8, kind: Kind, nonce: u16, inviter: bool },
+    Accepted { with: u16, kind: Kind, nonce: u16, inviter: bool },
     /// The other said no (or was busy).
-    Declined { with: u8, kind: Kind },
+    Declined { with: u16, kind: Kind },
     /// Nobody answered in time: this player's own (`mine`) or the other's.
-    Lapsed { with: u8, kind: Kind, mine: bool },
+    Lapsed { with: u16, kind: Kind, mine: bool },
     /// The other took its invitation back (it left, or asked something else).
-    Withdrawn { with: u8, kind: Kind },
+    Withdrawn { with: u16, kind: Kind },
 }
 
 #[derive(Debug, Default)]
@@ -51,13 +51,13 @@ pub struct Invites {
 
 impl Invites {
     /// A nonce no other player makes: the player's id in the top bits.
-    fn nonce(&mut self, me: u8) -> u16 {
+    fn nonce(&mut self, me: u16) -> u16 {
         self.count = (self.count + 1) & 0x0FFF;
         ((me as u16 & 0xF) << 12) | self.count
     }
 
     /// Ask `to` for `kind`. Refused while an invitation of this player's waits.
-    pub fn send(&mut self, me: u8, to: u8, kind: Kind, now: f32, out: &mut Vec<(u8, Msg)>) -> Result<u16, &'static str> {
+    pub fn send(&mut self, me: u16, to: u16, kind: Kind, now: f32, out: &mut Vec<(u16, Msg)>) -> Result<u16, &'static str> {
         if self.out.is_some() {
             return Err(tr("waiting for an answer"));
         }
@@ -77,7 +77,7 @@ impl Invites {
     /// the same thing: both want it, and the lower id's invitation stands on both sides
     /// (the higher id accepts it and takes its own back; the lower id waits for that yes).
     #[allow(clippy::too_many_arguments)]
-    pub fn heard(&mut self, me: u8, from: u8, kind: Kind, nonce: u16, now: f32, busy: bool, out: &mut Vec<(u8, Msg)>) -> Option<Settled> {
+    pub fn heard(&mut self, me: u16, from: u16, kind: Kind, nonce: u16, now: f32, busy: bool, out: &mut Vec<(u16, Msg)>) -> Option<Settled> {
         if self.asked.iter().any(|i| i.nonce == nonce && i.with == from) {
             return None;
         }
@@ -101,7 +101,7 @@ impl Invites {
     }
 
     /// The shown invitation answered by this player.
-    pub fn answer(&mut self, yes: bool, out: &mut Vec<(u8, Msg)>) -> Option<Settled> {
+    pub fn answer(&mut self, yes: bool, out: &mut Vec<(u16, Msg)>) -> Option<Settled> {
         let i = self.asked.pop_front()?;
         out.push((i.with, Msg::Answer { nonce: i.nonce, yes }));
         if yes {
@@ -119,28 +119,28 @@ impl Invites {
     }
 
     /// The answer to this player's invitation.
-    pub fn answered(&mut self, from: u8, nonce: u16, yes: bool) -> Option<Settled> {
+    pub fn answered(&mut self, from: u16, nonce: u16, yes: bool) -> Option<Settled> {
         let o = self.out.filter(|o| o.with == from && o.nonce == nonce)?;
         self.out = None;
         Some(if yes { Settled::Accepted { with: from, kind: o.kind, nonce, inviter: true } } else { Settled::Declined { with: from, kind: o.kind } })
     }
 
     /// `from` took invitation `nonce` back.
-    pub fn withdrawn(&mut self, from: u8, nonce: u16) -> Option<Settled> {
+    pub fn withdrawn(&mut self, from: u16, nonce: u16) -> Option<Settled> {
         let i = self.asked.iter().position(|i| i.with == from && i.nonce == nonce)?;
         let i = self.asked.remove(i)?;
         Some(Settled::Withdrawn { with: i.with, kind: i.kind })
     }
 
     /// Take this player's invitation back.
-    pub fn cancel(&mut self, out: &mut Vec<(u8, Msg)>) {
+    pub fn cancel(&mut self, out: &mut Vec<(u16, Msg)>) {
         if let Some(o) = self.out.take() {
             out.push((o.with, Msg::Quit { nonce: o.nonce }));
         }
     }
 
     /// A player who left: its invitations go, and this player's to it.
-    pub fn gone(&mut self, player: u8) {
+    pub fn gone(&mut self, player: u16) {
         self.asked.retain(|i| i.with != player);
         if self.out.is_some_and(|o| o.with == player) {
             self.out = None;
@@ -148,7 +148,7 @@ impl Invites {
     }
 
     /// The invitations that waited too long.
-    pub fn step(&mut self, now: f32, out: &mut Vec<(u8, Msg)>) -> Vec<Settled> {
+    pub fn step(&mut self, now: f32, out: &mut Vec<(u16, Msg)>) -> Vec<Settled> {
         let mut done = Vec::new();
         if let Some(o) = self.out.filter(|o| now - o.since >= INVITE_SECONDS) {
             self.out = None;
@@ -176,7 +176,7 @@ mod tests {
     }
 
     /// Two players' invitations, their messages passed by hand.
-    fn deliver(from: u8, msgs: Vec<(u8, Msg)>, to: &mut Invites, now: f32, busy: bool) -> (Vec<Settled>, Vec<(u8, Msg)>) {
+    fn deliver(from: u16, msgs: Vec<(u16, Msg)>, to: &mut Invites, now: f32, busy: bool) -> (Vec<Settled>, Vec<(u16, Msg)>) {
         let me = msgs.first().map_or(0, |m| m.0);
         let (mut settled, mut back) = (Vec::new(), Vec::new());
         for (_, m) in msgs {
@@ -214,7 +214,7 @@ mod tests {
         let mut out = Vec::new();
         a.send(2, 1, Kind::Trade, 0.0, &mut out).unwrap();
         // Three copies come: one prompt.
-        let copies: Vec<(u8, Msg)> = out.iter().cloned().chain(out.iter().cloned()).chain(out.iter().cloned()).collect();
+        let copies: Vec<(u16, Msg)> = out.iter().cloned().chain(out.iter().cloned()).chain(out.iter().cloned()).collect();
         deliver(2, copies, &mut b, 0.1, false);
         assert_eq!(b.asked.len(), 1);
         let mut back = Vec::new();

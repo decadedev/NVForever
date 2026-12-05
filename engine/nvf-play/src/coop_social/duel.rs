@@ -10,7 +10,7 @@
 //!
 
 use fnv_util::words::{tr, trf};
-use super::wire::Msg;
+use super::wire::{Msg, NOBODY};
 
 /// The countdown's length, milliseconds, from and to [design].
 pub const DELAY_MS: (u16, u16) = (2_000, 7_000);
@@ -136,7 +136,7 @@ pub enum Phase {
     /// The signal came at `since`: shoot.
     Draw { since: f32 },
     /// `winner` (a player id; None: nobody) at `since`.
-    Over { winner: Option<u8>, since: f32 },
+    Over { winner: Option<u16>, since: f32 },
     /// Finished: drop it.
     Done,
 }
@@ -157,8 +157,8 @@ pub enum Out {
 
 #[derive(Debug, Clone)]
 pub struct Duel {
-    pub with: u8,
-    pub me: u8,
+    pub with: u16,
+    pub me: u16,
     pub nonce: u16,
     /// The challenger: it starts the countdown and judges the hits.
     pub referee: bool,
@@ -174,7 +174,7 @@ pub struct Duel {
 
 impl Duel {
     /// A duel, straight to the positions.
-    pub fn new(me: u8, with: u8, nonce: u16, referee: bool, now: f32) -> Duel {
+    pub fn new(me: u16, with: u16, nonce: u16, referee: bool, now: f32) -> Duel {
         Duel { with, me, nonce, referee, phase: Phase::Positioning, since: now, mine: Stance::NoPistol, theirs_ready: false, sent_ready: None, both_since: None, hit_sent: false, told: None }
     }
 
@@ -254,7 +254,7 @@ impl Duel {
             }
             Phase::Draw { since } if now - since >= DRAW_SECONDS => {
                 if self.referee {
-                    out.push(Out::Send(Msg::DuelOver { nonce: self.nonce, winner: 255 }));
+                    out.push(Out::Send(Msg::DuelOver { nonce: self.nonce, winner: NOBODY }));
                 }
                 out.extend(self.over(None, now));
             }
@@ -269,7 +269,7 @@ impl Duel {
         self.phase = Phase::Countdown { draw_at: now + ms as f32 / 1000.0 };
     }
 
-    fn over(&mut self, winner: Option<u8>, now: f32) -> Vec<Out> {
+    fn over(&mut self, winner: Option<u16>, now: f32) -> Vec<Out> {
         self.phase = Phase::Over { winner, since: now };
         match winner {
             Some(w) if w == self.me => vec![Out::Say(tr("You win the duel").into()), Out::TheyFall],
@@ -316,7 +316,7 @@ impl Duel {
                 out.extend(self.over(Some(self.with), now));
                 out
             }
-            Msg::DuelOver { winner, .. } if !self.referee && !matches!(self.phase, Phase::Over { .. } | Phase::Done) => self.over((winner != 255).then_some(winner), now),
+            Msg::DuelOver { winner, .. } if !self.referee && !matches!(self.phase, Phase::Over { .. } | Phase::Done) => self.over((winner != NOBODY).then_some(winner), now),
             // Called off by the other before it was decided.
             Msg::Quit { .. } => self.called_off(tr("The duel is called off")),
             _ => Vec::new(),
@@ -472,7 +472,7 @@ mod tests {
         let Phase::Countdown { draw_at } = c.phase else { panic!() };
         c.step(draw_at, Stance::Ready, "B", 0);
         let o = c.step(draw_at + DRAW_SECONDS + 0.01, Stance::Ready, "B", 0);
-        assert!(o.contains(&Out::Send(Msg::DuelOver { nonce: 2, winner: 255 })) && says(&o, "draw"));
+        assert!(o.contains(&Out::Send(Msg::DuelOver { nonce: 2, winner: NOBODY })) && says(&o, "draw"));
     }
 
     #[test]

@@ -40,6 +40,7 @@ use crate::noise::{Identity, Opened, Secure};
 use crate::online::{HostInfo, Online, OnlineEvent, SocketAsk};
 use crate::seam::{self, Admit, Admission};
 use crate::sockets::{self, Sockets};
+use crate::net::PlayerId;
 
 /// The session's address for a guest's host by an online code (module notes): never a
 /// real host (the broadcast network's last address but one, port 1), never sent to.
@@ -200,11 +201,11 @@ impl Admission for KeyAdmission {
         false
     }
 
-    fn answer(&self, _token: u64, _id: Option<u8>) -> u64 {
+    fn answer(&self, _token: u64, _id: Option<PlayerId>) -> u64 {
         1
     }
 
-    fn answered(&self, _token: u64, _id: Option<u8>, _proof: u64) -> bool {
+    fn answered(&self, _token: u64, _id: Option<PlayerId>, _proof: u64) -> bool {
         true
     }
 

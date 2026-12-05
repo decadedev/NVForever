@@ -13,6 +13,7 @@
 //! sender's address proved, not anything the Hello says.
 
 use std::net::SocketAddr;
+use crate::net::PlayerId;
 
 /// A datagram transport, keyed by address. Datagrams may be lost, doubled or reordered;
 /// the session copes with all three.
@@ -38,9 +39,9 @@ pub trait Admission: Send {
     fn admits(&self, proof: u64) -> bool;
     /// Host: the proof its answer to the guest with `token` carries: a Welcome as `id`, or
     /// Full (None).
-    fn answer(&self, token: u64, id: Option<u8>) -> u64;
+    fn answer(&self, token: u64, id: Option<PlayerId>) -> u64;
     /// Guest: whether an answer's proof came from a host that holds the lobby's secret.
-    fn answered(&self, token: u64, id: Option<u8>, proof: u64) -> bool {
+    fn answered(&self, token: u64, id: Option<PlayerId>, proof: u64) -> bool {
         self.answer(token, id) == proof
     }
     /// Host: whether the Hello from `from` carrying `proof` and `token` may be let in. An
@@ -124,7 +125,7 @@ impl Admission for SharedSecret {
         proof != 0 && proof == self.0
     }
 
-    fn answer(&self, token: u64, id: Option<u8>) -> u64 {
+    fn answer(&self, token: u64, id: Option<PlayerId>) -> u64 {
         let id = id.map_or(0x100, u64::from);
         mix(mix(self.0 ^ mix(token)) ^ id).max(1)
     }

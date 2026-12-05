@@ -83,7 +83,7 @@ pub const SWEEP_FADE: f32 = 0.9;
 pub use crate::coop_mates::{Mate, SocialMates};
 
 /// The other player `id`, if it is in the session.
-pub fn mate(mates: &SocialMates, id: u8) -> Option<&Mate> {
+pub fn mate(mates: &SocialMates, id: u16) -> Option<&Mate> {
     mates.mates.iter().find(|m| m.id == id)
 }
 
@@ -167,7 +167,7 @@ impl Social {
     }
 
     /// Hits on player `id` do nothing now: it is this player's duel opponent.
-    pub fn spares(&self, id: u8) -> bool {
+    pub fn spares(&self, id: u16) -> bool {
         self.duel.as_ref().is_some_and(|d| d.with == id && d.harmless())
     }
 
@@ -294,7 +294,7 @@ fn input(
     let now = real.elapsed_secs();
     let s = &mut *social;
     let playing = *state.get() == PlayState::Playing;
-    let mut out: Vec<(u8, Msg)> = Vec::new();
+    let mut out: Vec<(u16, Msg)> = Vec::new();
     let keys = &input.keys;
     // The invitation on screen.
     if playing && s.wheel.is_none() && s.invites.shown().is_some() {
@@ -560,7 +560,7 @@ fn close_trade(s: &mut Social, now: f32) {
 
 /// An accepted invitation: its session starts here.
 #[allow(clippy::too_many_arguments)]
-fn start(s: &mut Social, with: u8, kind: Kind, nonce: u16, inviter: bool, mates: &SocialMates, now: f32, out: &mut Vec<(u8, Msg)>) {
+fn start(s: &mut Social, with: u16, kind: Kind, nonce: u16, inviter: bool, mates: &SocialMates, now: f32, out: &mut Vec<(u16, Msg)>) {
     s.stats.accepted += 1;
     let name = name_of(mates, with);
     let me = mates.me.unwrap_or(0);
@@ -700,7 +700,7 @@ fn hold(social: Res<Social>, mut intent: ResMut<MoveIntent>, mut control: ResMut
 fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<Social>, mates: Res<SocialMates>, sim: Res<SimState>) {
     let now = real.elapsed_secs();
     let s = &mut *social;
-    let mut out: Vec<(u8, Msg)> = Vec::new();
+    let mut out: Vec<(u16, Msg)> = Vec::new();
     let Some(me) = tables.me.filter(|_| tables.on) else {
         // Out of co-op: everything ends.
         if s.duel.is_some() || s.trade.is_some() || s.wheel.is_some() || s.invites.out.is_some() || !s.invites.asked.is_empty() {
@@ -772,14 +772,14 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
         }
     }
     // A player gone (left, lost): its sessions end.
-    let gone = |id: u8| mate(&mates, id).is_none_or(|m| m.lost);
+    let gone = |id: u16| mate(&mates, id).is_none_or(|m| m.lost);
     // A duel ends when either player goes. A link lost looks the same from both ends, so
     // the session decides: the host stays, and a guest that has lost the host for
     // DROPPED_SECONDS (or has no session left) is the one who disconnected.
     let host_lost = mates.me.is_none() || (mates.me != Some(0) && mate(&mates, 0).is_some_and(|m| m.lost));
     s.host_lost_since = if host_lost { s.host_lost_since.or(Some(now)) } else { None };
     let dropped = mates.me.is_none() || s.host_lost_since.is_some_and(|t| now - t >= DROPPED_SECONDS);
-    let left = |id: u8| mates.me.is_some() && mate(&mates, id).is_none();
+    let left = |id: u16| mates.me.is_some() && mate(&mates, id).is_none();
     for i in s.invites.asked.iter().map(|i| i.with).chain(s.invites.out.map(|o| o.with)).filter(|&i| gone(i)).collect::<Vec<_>>() {
         s.invites.gone(i);
     }
@@ -802,7 +802,7 @@ fn talk(real: Res<Time<Real>>, mut tables: ResMut<Tables>, mut social: ResMut<So
     }
 }
 
-fn name_of(mates: &SocialMates, id: u8) -> String {
+fn name_of(mates: &SocialMates, id: u16) -> String {
     mate(mates, id).map_or_else(|| trf("Player {n}", &[("n", &(id + 1))]), |m| m.name.clone())
 }
 
@@ -814,7 +814,7 @@ fn invitation_word(kind: Kind) -> &'static str {
 }
 
 /// What the duel asked for.
-fn duel_outs(s: &mut Social, outs: Vec<Out>, mates: &SocialMates, now: f32, out: &mut Vec<(u8, Msg)>) {
+fn duel_outs(s: &mut Social, outs: Vec<Out>, mates: &SocialMates, now: f32, out: &mut Vec<(u16, Msg)>) {
     let Some(with) = s.duel.as_ref().map(|d| d.with) else { return };
     for o in outs {
         match o {
@@ -849,7 +849,7 @@ fn duel_step(
 ) {
     let now = real.elapsed_secs();
     let s = &mut *social;
-    let mut out: Vec<(u8, Msg)> = Vec::new();
+    let mut out: Vec<(u16, Msg)> = Vec::new();
     let Some(player) = player else { return };
     if let Some(d) = s.duel.as_ref() {
         let with = d.with;
@@ -909,7 +909,7 @@ fn duel_step(
 }
 
 /// A trade message heard.
-fn trade_heard(s: &mut Social, m: Msg, sim: &SimState, now: f32, out: &mut Vec<(u8, Msg)>) {
+fn trade_heard(s: &mut Social, m: Msg, sim: &SimState, now: f32, out: &mut Vec<(u16, Msg)>) {
     let Some(t) = s.trade.as_mut() else { return };
     let with = t.book.with;
     // What this player has up for trade (not what is worn, nor quest items: `my_stock`).
@@ -983,7 +983,7 @@ fn item_name(sim: &SimState, item: u32) -> String {
 fn trade_step(real: Res<Time<Real>>, mut social: ResMut<Social>, mut tables: ResMut<Tables>, mut sim: ResMut<SimState>) {
     let now = real.elapsed_secs();
     let s = &mut *social;
-    let mut out: Vec<(u8, Msg)> = Vec::new();
+    let mut out: Vec<(u16, Msg)> = Vec::new();
     // Caps given back.
     if s.refund > 0 {
         let _ = sim.world.add_item(FormId::PLAYER_REF, fnv_game::caravan::CAPS, s.refund.min(i32::MAX as u32) as i32);
@@ -1049,7 +1049,7 @@ fn trade_screen(
         return;
     };
     let with = t.book.with;
-    let mut out: Vec<(u8, Msg)> = Vec::new();
+    let mut out: Vec<(u16, Msg)> = Vec::new();
     if !t.opened {
         input.clear();
         if active.0.is_none() && *state.get() == PlayState::Playing {

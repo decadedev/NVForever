@@ -39,6 +39,9 @@ impl Kind {
 /// The most stock items one message carries (6 bytes each, under the table blob's limit).
 pub const STOCK_PAGE: usize = 120;
 
+/// A duel's winner when nobody won (protocol 160: a player id is two bytes).
+pub const NOBODY: u16 = u16::MAX;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
     /// Would you like to …? `nonce` names the session from here on.
@@ -52,8 +55,8 @@ pub enum Msg {
     DuelFreeze { nonce: u16, delay_ms: u16 },
     /// Duel: the sender's shot hit.
     DuelHit { nonce: u16 },
-    /// Duel, from the challenger: who won (a player id; 255 nobody).
-    DuelOver { nonce: u16, winner: u8 },
+    /// Duel, from the challenger: who won (a player id; [`NOBODY`] nobody).
+    DuelOver { nonce: u16, winner: u16 },
     /// Duel, from the loser to every player: its own game threw its body with this
     /// velocity (whole game units a second, game space), so every copy of it is thrown
     /// the same [design: the propulsion is sent to all players].
@@ -104,7 +107,7 @@ impl Msg {
             Msg::DuelReady { nonce, ready } => w.u8(10).u16(*nonce).u8(*ready as u8),
             Msg::DuelFreeze { nonce, delay_ms } => w.u8(11).u16(*nonce).u16(*delay_ms),
             Msg::DuelHit { nonce } => w.u8(12).u16(*nonce),
-            Msg::DuelOver { nonce, winner } => w.u8(13).u16(*nonce).u8(*winner),
+            Msg::DuelOver { nonce, winner } => w.u8(13).u16(*nonce).u16(*winner),
             Msg::Thrown { nonce, velocity } => w.u8(14).u16(*nonce).u32(velocity[0] as u32).u32(velocity[1] as u32).u32(velocity[2] as u32),
             Msg::TradeBrowse { nonce } => w.u8(20).u16(*nonce),
             Msg::TradeStock { nonce, page, pages, items } => {
@@ -134,7 +137,7 @@ impl Msg {
             10 => Msg::DuelReady { nonce, ready: r.u8()? != 0 },
             11 => Msg::DuelFreeze { nonce, delay_ms: r.u16()? },
             12 => Msg::DuelHit { nonce },
-            13 => Msg::DuelOver { nonce, winner: r.u8()? },
+            13 => Msg::DuelOver { nonce, winner: r.u16()? },
             14 => Msg::Thrown { nonce, velocity: [r.u32()? as i32, r.u32()? as i32, r.u32()? as i32] },
             20 => Msg::TradeBrowse { nonce },
             21 => {
@@ -188,7 +191,7 @@ mod tests {
             Msg::DuelReady { nonce: 1, ready: true },
             Msg::DuelFreeze { nonce: 1, delay_ms: 6_999 },
             Msg::DuelHit { nonce: 1 },
-            Msg::DuelOver { nonce: 1, winner: 255 },
+            Msg::DuelOver { nonce: 1, winner: NOBODY },
             Msg::Thrown { nonce: 1, velocity: [-226, 226, 180] },
             Msg::TradeBrowse { nonce: 2 },
             Msg::TradeStock { nonce: 2, page: 0, pages: 2, items: vec![(0x0001_5169, 3), (0xF, 1)] },

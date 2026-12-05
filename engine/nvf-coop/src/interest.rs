@@ -23,7 +23,7 @@
 //! showing it frozen; when it comes back the host sends its look and name before its
 //! state [design].
 
-use crate::net::{Place, PlayerState};
+use crate::net::{Place, PlayerId, PlayerState};
 
 /// An exterior cell's side, game units: the same as `fnv_world::CELL_SIZE` (this crate
 /// does not depend on it).
@@ -59,11 +59,11 @@ impl Interest {
     /// Of the players `others` (id, state), those `viewer` hears at the full rate: all its
     /// near ones, or in a crowd the [`Self::crowd`] nearest of them ([`ALL`] when no
     /// crowd limits it).
-    pub fn close<'a>(&self, viewer: &PlayerState, others: impl Iterator<Item = (u8, &'a PlayerState)>) -> Players {
+    pub fn close<'a>(&self, viewer: &PlayerState, others: impl Iterator<Item = (PlayerId, &'a PlayerState)>) -> Players {
         if self.crowd == 0 {
             return ALL;
         }
-        let mut near: Vec<(f32, u8)> = others.filter(|(_, s)| self.tier(Some(viewer), s, false) == Tier::Near).map(|(id, s)| (distance2(viewer.feet, s.feet), id)).collect();
+        let mut near: Vec<(f32, PlayerId)> = others.filter(|(_, s)| self.tier(Some(viewer), s, false) == Tier::Near).map(|(id, s)| (distance2(viewer.feet, s.feet), id)).collect();
         if near.len() <= usize::from(self.crowd) {
             return ALL;
         }
@@ -128,29 +128,43 @@ fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
     x * x + y * y + z * z
 }
 
-/// A set of players by id, every id a `u8` can hold [design: a fixed 32 bytes a guest,
-/// no allocation, so the host's checks per state stay a few instructions at any count].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Players([u64; 4]);
+/// A set of players by id, ids 0 to [`SET_IDS`] - 1 [design: a fixed 512 bytes a guest,
+/// no allocation, so the host's checks per state stay a few instructions at any count; an
+/// id past it is in no set].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Players([u64; SET_IDS / 64]);
+
+/// The ids a [`Players`] holds: every player id up to [`crate::net::MAX_PEERS`].
+pub const SET_IDS: usize = 4096;
+
+impl Default for Players {
+    fn default() -> Self {
+        Players::NONE
+    }
+}
 
 impl Players {
-    pub const NONE: Players = Players([0; 4]);
-    pub const ALL: Players = Players([u64::MAX; 4]);
+    pub const NONE: Players = Players([0; SET_IDS / 64]);
+    pub const ALL: Players = Players([u64::MAX; SET_IDS / 64]);
 
-    pub fn has(&self, id: u8) -> bool {
-        self.0[usize::from(id >> 6)] & (1 << (id & 63)) != 0
+    pub fn has(&self, id: PlayerId) -> bool {
+        self.0.get(usize::from(id >> 6)).is_some_and(|w| w & (1 << (id & 63)) != 0)
     }
 
-    pub fn add(&mut self, id: u8) {
-        self.0[usize::from(id >> 6)] |= 1 << (id & 63);
+    pub fn add(&mut self, id: PlayerId) {
+        if let Some(w) = self.0.get_mut(usize::from(id >> 6)) {
+            *w |= 1 << (id & 63);
+        }
     }
 
-    pub fn remove(&mut self, id: u8) {
-        self.0[usize::from(id >> 6)] &= !(1 << (id & 63));
+    pub fn remove(&mut self, id: PlayerId) {
+        if let Some(w) = self.0.get_mut(usize::from(id >> 6)) {
+            *w &= !(1 << (id & 63));
+        }
     }
 
     /// This set with `id` in it.
-    pub fn with(mut self, id: u8) -> Players {
+    pub fn with(mut self, id: PlayerId) -> Players {
         self.add(id);
         self
     }
@@ -217,7 +231,7 @@ mod tests {
     fn in_a_crowd_only_the_nearest_come_at_the_full_rate() {
         let i = Interest { crowd: 3, ..Interest::RP };
         let me = at(WASTE, 0.0, 0.0);
-        let others: Vec<(u8, PlayerState)> = (1..=6u8).map(|id| (id, at(WASTE, f32::from(id) * 100.0, 0.0))).chain([(9, at(WASTE, CELL * 3.0, 0.0))]).collect();
+        let others: Vec<(PlayerId, PlayerState)> = (1..=6u16).map(|id| (id, at(WASTE, f32::from(id) * 100.0, 0.0))).chain([(9, at(WASTE, CELL * 3.0, 0.0))]).collect();
         let close = i.close(&me, others.iter().map(|(id, s)| (*id, s)));
         assert_eq!(close, Players::NONE.with(1).with(2).with(3));
         // Few enough near ones (the far one does not count): all.
@@ -228,15 +242,19 @@ mod tests {
     #[test]
     fn player_sets_hold_every_id() {
         let mut s = Players::NONE;
-        for id in [0u8, 63, 64, 127, 128, 200, 254, 255] {
+        for id in [0u16, 63, 64, 127, 128, 200, 254, 255, 1000, 4095] {
             assert!(!s.has(id));
             s.add(id);
             assert!(s.has(id));
         }
-        assert_eq!(s.len(), 8);
+        assert_eq!(s.len(), 10);
+        // Past the set's ids: in no set, and adding one changes nothing.
+        s.add(4096);
+        assert!(!s.has(4096) && !ALL.has(u16::MAX));
+        assert_eq!(s.len(), 10);
         s.remove(200);
         assert!(!s.has(200) && s.has(254));
-        assert!((0..=255u8).all(|id| ALL.has(id)));
+        assert!((0..SET_IDS as u16).all(|id| ALL.has(id)));
         assert!(Players::NONE.is_empty());
     }
 }

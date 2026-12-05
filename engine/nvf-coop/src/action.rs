@@ -10,7 +10,7 @@
 //!   stamped on it by the host: the `from` a guest writes is never read.
 //! - **The host's** own actions go to every guest as they are.
 //!
-//! An item: [`ACTION`], the game, the sender's id ([`ANYONE`] from a guest), the table
+//! An item: [`ACTION`], the game, the sender's id (u16; [`ANYONE`] from a guest), the table
 //! (u32), then the blob, at most [`BLOB_MAX`] bytes. Little-endian.
 //!
 //! The host's checks ([`Actions`]): the item parses, its blob is within [`BLOB_MAX`], its
@@ -23,23 +23,24 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::guard::{Ctx, Kind, Rate, Reason, Rule, Subject, Verdict};
+use crate::net::PlayerId;
 
 /// The reliable item kind of an action [design: the first of the social layer's range,
 /// 0x40-0x5F; 0x41-0x57 are kept for its later parts, 0x58-0x5F for the conversation's].
 pub const ACTION: u8 = 0x40;
 /// The most an action's blob takes [design: one stock page of a trade, with room].
 pub const BLOB_MAX: usize = 1024;
-/// The sender byte of a guest's action: the host stamps the real one.
-pub const ANYONE: u8 = 255;
-/// The bytes before the blob.
-const HEAD: usize = 7;
+/// The sender of a guest's action: the host stamps the real one.
+pub const ANYONE: PlayerId = PlayerId::MAX;
+/// The bytes before the blob (protocol 160: the sender is two bytes).
+const HEAD: usize = 8;
 
 /// An action as the game side sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Action {
     pub game: u8,
     /// The sender (the host's stamp; [`ANYONE`] in a guest's own item).
-    pub from: u8,
+    pub from: PlayerId,
     /// Whom or what it is for: the game side's (a player's id, a table's reference).
     pub table: u32,
     pub blob: Vec<u8>,
@@ -52,7 +53,8 @@ impl Action {
             return None;
         }
         let mut b = Vec::with_capacity(HEAD + self.blob.len());
-        b.extend_from_slice(&[ACTION, self.game, self.from]);
+        b.extend_from_slice(&[ACTION, self.game]);
+        b.extend_from_slice(&self.from.to_le_bytes());
         b.extend_from_slice(&self.table.to_le_bytes());
         b.extend_from_slice(&self.blob);
         Some(b)
@@ -63,14 +65,15 @@ impl Action {
         if item.len() < HEAD || item[0] != ACTION || item.len() - HEAD > BLOB_MAX {
             return None;
         }
-        let table = u32::from_le_bytes([item[3], item[4], item[5], item[6]]);
-        Some(Action { game: item[1], from: item[2], table, blob: item[HEAD..].to_vec() })
+        let from = PlayerId::from_le_bytes([item[2], item[3]]);
+        let table = u32::from_le_bytes([item[4], item[5], item[6], item[7]]);
+        Some(Action { game: item[1], from, table, blob: item[HEAD..].to_vec() })
     }
 }
 
 /// What the host does with guest `from`'s admitted action: the action as the others get
 /// it (the sender stamped), to take here and to send to every guest but `from`.
-pub fn relay(from: u8, mut action: Action) -> Action {
+pub fn relay(from: PlayerId, mut action: Action) -> Action {
     action.from = from;
     action
 }
@@ -78,14 +81,14 @@ pub fn relay(from: u8, mut action: Action) -> Action {
 /// A game's own check on its actions' blobs, on the host (the game side's).
 pub trait GameRule: Send + Sync {
     /// `from` is the guest by its address; `ctx.last` is its last accepted state.
-    fn check(&self, ctx: &Ctx, from: u8, table: u32, blob: &[u8]) -> Verdict;
+    fn check(&self, ctx: &Ctx, from: PlayerId, table: u32, blob: &[u8]) -> Verdict;
 }
 
 /// A rule that takes every blob (a game with only the rate to keep).
 pub struct AnyBlob;
 
 impl GameRule for AnyBlob {
-    fn check(&self, _: &Ctx, _: u8, _: u32, _: &[u8]) -> Verdict {
+    fn check(&self, _: &Ctx, _: PlayerId, _: u32, _: &[u8]) -> Verdict {
         Verdict::Accept
     }
 }
@@ -100,7 +103,7 @@ struct Bucket {
 #[derive(Default)]
 pub struct Actions {
     games: HashMap<u8, (Rate, Box<dyn GameRule>)>,
-    buckets: Mutex<HashMap<(u8, u8), Bucket>>,
+    buckets: Mutex<HashMap<(PlayerId, u8), Bucket>>,
 }
 
 impl Actions {
@@ -114,7 +117,7 @@ impl Actions {
         self.games.insert(game, (rate, rule));
     }
 
-    fn within_rate(&self, from: u8, game: u8, rate: Rate, now: Instant) -> bool {
+    fn within_rate(&self, from: PlayerId, game: u8, rate: Rate, now: Instant) -> bool {
         let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         let b = buckets.entry((from, game)).or_insert(Bucket { tokens: rate.burst, at: now });
         let dt = now.saturating_duration_since(b.at).as_secs_f32();
@@ -147,7 +150,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn ctx(from: Option<u8>, now: Instant) -> Ctx<'static> {
+    fn ctx(from: Option<PlayerId>, now: Instant) -> Ctx<'static> {
         Ctx { from_id: from, kind: Actions::kind(), now, last: None, forms: None }
     }
 
@@ -186,7 +189,7 @@ mod tests {
 
     struct Short;
     impl GameRule for Short {
-        fn check(&self, _: &Ctx, _: u8, _: u32, blob: &[u8]) -> Verdict {
+        fn check(&self, _: &Ctx, _: PlayerId, _: u32, blob: &[u8]) -> Verdict {
             if blob.len() <= 2 {
                 Verdict::Accept
             } else {
@@ -201,7 +204,7 @@ mod tests {
         acts.register(7, Rate { burst: 2.0, per_sec: 1.0 }, Box::new(Short));
         let now = Instant::now();
         let item = |game: u8, blob: Vec<u8>| Action { game, from: ANYONE, table: 1, blob }.encode().unwrap();
-        let check = |acts: &Actions, from: Option<u8>, item: &[u8], now: Instant| acts.check(&ctx(from, now), &Subject::Item(item));
+        let check = |acts: &Actions, from: Option<PlayerId>, item: &[u8], now: Instant| acts.check(&ctx(from, now), &Subject::Item(item));
         assert_eq!(check(&acts, Some(1), &item(7, vec![1]), now), Verdict::Accept);
         assert_eq!(check(&acts, Some(1), &item(8, vec![1]), now), Verdict::Drop(Reason::Rule("action of no known game")));
         assert_eq!(check(&acts, Some(1), &item(7, vec![1, 2, 3]), now), Verdict::Drop(Reason::Rule("long")), "the game's own rule");
