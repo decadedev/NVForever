@@ -8,7 +8,7 @@
 //!   by a rename so a reader never sees half a reply.
 //!
 //! Verbs: `status` (place, position, heading, the co-op link and every other player it
-//! draws, frame rate), `console` (`args.line`: run on the game's own console, as the test
+//! draws, frame rate), `screenshot` (captures the rendered client window), `console` (`args.line`: run on the game's own console, as the test
 //! aid runs lines; the reply holds the lines it said), `quit`; world inspection for
 //! placing content: `look` (what the crosshair's ray meets: point, surface normal, the
 //! reference, its base, type and name), `ground {x, y}` (the first collision straight
@@ -28,6 +28,7 @@ use crate::coop::Coop;
 use bevy::app::AppExit;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use nvf_play::console::{Console, ConsoleAid, ConsoleCall, SearchIndex};
 use nvf_play::script::ScriptState;
 use nvf_play::player::Player;
@@ -149,6 +150,7 @@ fn hit_json(h: &fnv_phys::RayHit, sim: Option<&nvf_play::sim::SimState>, index: 
 
 #[allow(clippy::too_many_arguments)]
 fn serve(
+    mut commands: Commands,
     mut ch: ResMut<Channel>,
     time: Res<Time>,
     coop: Option<Res<Coop>>,
@@ -189,6 +191,27 @@ fn serve(
     let verb = req.get("verb").and_then(Value::as_str).unwrap_or("");
     let args = req.get("args").cloned().unwrap_or(Value::Null);
     let reply = match verb {
+        "screenshot" => {
+            let Some(request) = id.as_u64() else {
+                write_atomic(&out, &json!({ "id": id, "ok": false, "error": "screenshot needs a numeric request id" }));
+                return;
+            };
+            let path = ch.dir.join(format!("{}-{request}.png", ch.pid));
+            if let Err(error) = fnv_install::guard_write(&path, None) {
+                write_atomic(&out, &json!({ "id": request, "ok": false, "error": error.to_string() }));
+                return;
+            }
+            commands.spawn(Screenshot::primary_window()).observe(move |event: On<ScreenshotCaptured>| {
+                let saved = event.image.clone().try_into_dynamic().map_err(|e| e.to_string())
+                    .and_then(|image| image.save(&path).map_err(|e| e.to_string()));
+                let reply = match saved {
+                    Ok(()) => json!({ "id": request, "ok": true, "path": path }),
+                    Err(error) => json!({ "id": request, "ok": false, "error": error }),
+                };
+                write_atomic(&out, &reply);
+            });
+            return;
+        }
         "status" => {
             let link = coop.as_deref().map(|c| link_json(&c.rp_view()));
             json!({

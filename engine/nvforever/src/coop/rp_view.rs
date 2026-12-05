@@ -59,10 +59,11 @@ impl Coop {
 
     pub(crate) fn rp_view(&self) -> LinkView {
         let link = self.link.as_ref();
+        let id = link.and_then(|l| l.id());
         LinkView {
-            joined: link.is_some(),
+            joined: id.is_some(),
             host: link.is_some_and(|l| l.is_host()),
-            id: link.and_then(|l| l.id()),
+            id,
             peers: self.peers.iter().map(|(id, p)| PeerView { id: *id, name: p.name.clone(), lost: p.lost, drawn: p.root.is_some(), newest: p.newest() }).collect(),
         }
     }
