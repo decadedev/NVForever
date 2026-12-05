@@ -139,6 +139,9 @@ fn keys(
 ) {
     let typed: Vec<KeyboardInput> = typed.read().filter(|k| k.state.is_pressed()).cloned().collect();
     if !chat.open {
+        // Retain ownership for the frame that closed chat, so pause and other
+        // input systems cannot see the same Escape or Enter press.
+        field.0 = false;
         let wanted = ui.take_chat();
         let free = *state.get() == PlayState::Playing
             && !ui.busy()
@@ -208,7 +211,6 @@ fn keys(
     }
     if close || *state.get() != PlayState::Playing {
         chat.open = false;
-        field.0 = false;
         info!("rp: chat closed");
     }
 }
