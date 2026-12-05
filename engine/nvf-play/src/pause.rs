@@ -296,6 +296,29 @@ pub fn picture_held(mode: MenuPause, paused: bool, state: PlayState) -> bool {
     paused || state == PlayState::Loading || (mode == MenuPause::Original && state != PlayState::Playing)
 }
 
+/// The world is shared with other players (a co-op lobby or a FALLOUT RP server: the
+/// link is up, nvforever's `coop.rs` keeps this in step with it). Then no menu holds the
+/// world, the pause menu included: the virtual clock runs on behind every menu
+/// ([`clock_held`]) and the player's body keeps stepping under them with no movement
+/// keys (`crate::player`'s `step`), so a jump comes down and a fall lands whatever menu
+/// is open. A menu still takes the keys and the pointer, and the scripts still stand
+/// still under it (game logic is the server's). Without this a player could jump, open
+/// Esc at the top and hang there for everyone else [owner 2026-12-05, FALLOUT RP: "no
+/// floating when opening ESC mid-jump", "non-pausing menus"].
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedWorld(pub bool);
+
+/// Whether the virtual clock stops this frame: [`picture_held`], the free camera's or
+/// photo mode's hold (`held_by_cam`), but in a shared world ([`SharedWorld`]) only a
+/// loading screen.
+pub fn clock_held(mode: MenuPause, paused: bool, state: PlayState, held_by_cam: bool, shared: bool) -> bool {
+    if shared {
+        state == PlayState::Loading
+    } else {
+        picture_held(mode, paused, state) || held_by_cam
+    }
+}
+
 /// Real time spent while the virtual clock stood still, and this frame's share of it.
 #[derive(Resource, Default, Debug)]
 pub struct PlayClock {
@@ -456,13 +479,18 @@ fn freeze_picture(
     state: Res<State<PlayState>>,
     free_cam: Option<Res<crate::free_cam::FreeCam>>,
     photo: Option<Res<crate::photo_mode::PhotoMode>>,
+    shared: Option<Res<SharedWorld>>,
     mut clock: ResMut<Time<Virtual>>,
 ) {
     let held_by_photo = photo.is_some_and(|p| p.holds_world());
     let held_by_cam = free_cam.is_some_and(|f| f.holds_world()) || held_by_photo;
-    let stop = picture_held(*mode, paused.0, *state.get()) || held_by_cam;
+    let shared = shared.is_some_and(|s| s.0);
+    let stop = clock_held(*mode, paused.0, *state.get(), held_by_cam, shared);
     if clock.is_paused() != stop {
-        let why = if paused.0 {
+        // In a shared world only a loading screen stops it.
+        let why = if shared {
+            "a loading screen"
+        } else if paused.0 {
             "the pause menu"
         } else if *state.get() == PlayState::Loading {
             "a loading screen"
@@ -1962,6 +1990,7 @@ impl Plugin for PausePlugin {
         app.add_systems(PostUpdate, crate::interface::glow_offsets.after(bevy::ui::UiSystems::Layout));
         app.add_observer(draw_boxed);
         app.init_resource::<Paused>()
+            .init_resource::<SharedWorld>()
             .init_resource::<PageRequest>()
             .init_resource::<Page>()
             .init_resource::<LoadList>()
@@ -6609,6 +6638,26 @@ mod tests {
         schedule.add_systems((crate::script::run_scripts, crate::script::start_world_aids, tick_play_clock).chain());
         schedule.initialize(&mut world).expect("the schedule builds");
         assert!(world.resource::<WorldAidClock>().from_scripts);
+    }
+
+    #[test]
+    fn a_shared_world_runs_the_clock_under_every_menu_and_stops_it_only_for_loading() {
+        use PlayState::*;
+        for mode in [MenuPause::Living, MenuPause::Original] {
+            for cam in [false, true] {
+                // Single player: the pause menu always holds it, as before.
+                assert!(clock_held(mode, true, Menu, cam, false));
+                // Shared: not the pause menu, not a menu, not dialogue, not a camera hold.
+                assert!(!clock_held(mode, true, Menu, cam, true), "{mode:?} {cam}");
+                assert!(!clock_held(mode, false, Menu, cam, true));
+                assert!(!clock_held(mode, false, Dialogue, cam, true));
+                assert!(!clock_held(mode, false, Playing, cam, true));
+                assert!(clock_held(mode, false, Loading, cam, true));
+                assert!(clock_held(mode, true, Loading, cam, true));
+            }
+            assert_eq!(clock_held(mode, false, Menu, false, false), mode == MenuPause::Original);
+            assert!(clock_held(mode, false, Playing, true, false));
+        }
     }
 
     #[test]
