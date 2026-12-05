@@ -1726,6 +1726,11 @@ fn write(path: &Path, b: &Bindings) -> Result<(), String> {
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardCapture(pub bool);
 
+/// A game mode's own text field is open (a chat line): the keyboard is held for it as for
+/// the settings search ([`KeyboardCapture`]), while the world goes on [design].
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextFieldOpen(pub bool);
+
 /// Presses follow [`InputDevice`]; releases query both devices [design, #2200].
 /// While the console's free camera flies (`crate::free_cam`) its
 /// keys are the camera's: no control reads as pressed; while a text field has the keys

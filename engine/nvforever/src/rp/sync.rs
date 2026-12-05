@@ -11,7 +11,8 @@
 //!   For [`STARTUP_PIN`] after the first inventory of a run, the server's is kept: what
 //!   the start-up adds or takes is undone, never reported (a new character waits it out
 //!   before its first report, so the server adopts the inventory whole).
-//! - **Notices and chat** from the server are shown in the top-left message area.
+//! - **Notices** from the server are shown in the top-left message area; notices and chat
+//!   lines go on to the chat box (`super::chat`), world objects to `super::world`.
 //! - **The character's spot.** On joining, the server says where the character last stood;
 //!   once the world is playable the player travels there (behind a loading screen).
 
@@ -92,23 +93,19 @@ fn run_changes(st: &mut ScriptState, changes: &[(u32, i32)]) {
     }
 }
 
-/// Text the console reads as one string argument.
-fn quoted(text: &str) -> String {
-    text.chars().map(|c| if c == '"' { '\'' } else { c }).filter(|c| !c.is_control()).collect()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn sync(
     mut s: ResMut<RpSync>,
     loc: Option<Res<Location>>,
     mut travel: MessageWriter<TravelRequest>,
-    coop: Option<Res<Coop>>,
+    coop: Option<ResMut<Coop>>,
     mut sim: Option<ResMut<SimState>>,
     mut script: Option<ResMut<ScriptState>>,
     mut corner: Option<ResMut<CornerMessages>>,
     loading: Option<Res<nvf_play::loading::Loading>>,
+    (mut chat, mut world): (ResMut<super::chat::RpChat>, ResMut<super::world::RpWorld>),
 ) {
-    let Some(coop) = coop else { return };
+    let Some(mut coop) = coop else { return };
     for (_, item) in rp_view::inbox_take() {
         match item.first().copied() {
             Some(kind::INV_SET) => {
@@ -117,15 +114,26 @@ fn sync(
                     s.want = Some((serial, stacks));
                 }
             }
-            Some(kind::NOTICE) | Some(kind::CHAT) => {
-                if let Some((k, text)) = rp::decode_text(&item) {
-                    let shown = if k == kind::CHAT { serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("line").and_then(|l| l.as_str()).map(str::to_string)).unwrap_or(text) } else { text };
-                    info!("rp: {} {shown}", if k == kind::CHAT { "chat" } else { "notice" });
-                    if let Some(c) = corner.as_deref_mut() {
-                        c.push(Note::from(shown));
+            // Notices show in the corner as the game's own messages, and in the chat box.
+            Some(kind::NOTICE) => {
+                if let (Some((_, text)), Some(c)) = (rp::decode_text(&item), corner.as_deref_mut()) {
+                    info!("rp: notice {text}");
+                    c.push(Note::from(text));
+                }
+                chat.inbox.push(item);
+            }
+            Some(kind::CHAT) => chat.inbox.push(item),
+            Some(kind::ROSTER) => {
+                let Some(v) = rp::decode_text(&item).and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
+                let me = coop.rp_view().id;
+                for n in v.get("names").and_then(|n| n.as_array()).into_iter().flatten() {
+                    let (Some(id), Some(name)) = (n.get("id").and_then(|i| i.as_u64()), n.get("name").and_then(|s| s.as_str())) else { continue };
+                    if Some(id as u8) != me {
+                        coop.rp_rename(id as u8, name);
                     }
                 }
             }
+            Some(kind::PLACE | kind::OBJ | kind::PROGRESS) => world.inbox.push(item),
             Some(kind::SPOT) => {
                 let Some(v) = rp::decode_text(&item).and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
                 let form = v.get("form").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
@@ -226,11 +234,4 @@ fn sync(
         info!("rp: reported the inventory to the server ({} stacks)", have.len());
         s.reported = Some(have);
     }
-}
-
-/// Send a chat line typed by the player (`/me waves`, or plain speech) to the server.
-#[allow(dead_code)]
-pub fn send_chat(coop: &Coop, line: &str) -> bool {
-    let v = serde_json::json!({ "line": quoted(line) });
-    coop.rp_send(rp::encode_text(kind::CHAT, &v.to_string()))
 }

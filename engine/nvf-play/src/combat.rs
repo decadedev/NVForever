@@ -546,6 +546,17 @@ pub struct ImpactFx {
     pub splatter: bool,
 }
 
+/// The player's melee blow landed on the world, not on an actor: where, the reference it
+/// struck (when the collision names one) and the weapon [design: for game modes, such as
+/// mining by striking a deposit].
+#[derive(Message, Clone, Copy, Debug)]
+pub struct WorldStruck {
+    pub point: V3,
+    pub normal: V3,
+    pub reference: Option<u32>,
+    pub weapon: FormId,
+}
+
 /// An explosion went off: its EXPL and where.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ExplosionFx {
@@ -2196,6 +2207,7 @@ impl Plugin for CombatPlugin {
             .init_resource::<ShotVisuals>()
             .add_message::<ShotFired>()
             .add_message::<ImpactFx>()
+            .add_message::<WorldStruck>()
             .add_message::<CasingFx>()
             .add_message::<ExplosionFx>()
             .init_resource::<HitFeedback>()
@@ -5293,7 +5305,7 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, mut loops): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, MessageWriter<LoopSound>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, mut world_struck): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<Messages<WorldStruck>>>),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
@@ -5485,6 +5497,9 @@ fn melee(
                 if hits.is_empty() {
                     let ahead = world.ray(eye, vec::add(eye, vec::scale(player.look_dir(), 400.0)), &[]);
                     struck_world = ahead.clone().filter(|h| h.actor.is_none() && h.distance <= reach);
+                    if let (Some(h), Some(out)) = (struck_world.as_ref(), world_struck.as_deref_mut()) {
+                        out.write(WorldStruck { point: h.point, normal: h.normal, reference: h.object.map(|o| o as u32), weapon: id });
+                    }
                     info!(
                         "combat: swing misses (reach {reach:.0}); straight ahead: {}",
                         ahead.map_or("nothing within 400".to_string(), |h| format!("{} at {:.0}", h.actor.map_or("the world".to_string(), |a| format!("actor {a:08X}")), h.distance))

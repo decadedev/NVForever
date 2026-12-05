@@ -50,6 +50,15 @@ use std::collections::HashMap;
 
 pub struct ActivatePlugin;
 
+/// The crosshair's target is found (for systems that take it over, such as a game
+/// server's work prompt) [design].
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Targeting;
+
+/// E acts on the target.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Activating;
+
 impl Plugin for ActivatePlugin {
     fn build(&self, app: &mut App) {
         crate::visual_root_cache::install(app);
@@ -58,7 +67,7 @@ impl Plugin for ActivatePlugin {
             .init_resource::<HudMessage>()
             .init_resource::<ActivateNext>()
             .insert_resource(AutoActivate::from_env())
-            .add_systems(Update, (shift_talks, find_target, crate::quick_loot::follow, activate).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)))
+            .add_systems(Update, (shift_talks, find_target.in_set(Targeting), crate::quick_loot::follow, activate.in_set(Activating)).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)))
             .add_systems(Update, sync_visuals.in_set(PlaySet::Sync));
     }
 }
@@ -938,6 +947,10 @@ pub(crate) fn activate(
     }
     // A downed co-op player: the revive takes E (`nvforever`'s `coop.rs`).
     if matches!(t.action, Action::Revive { .. }) {
+        return;
+    }
+    // Work a game server gave the reference: its own system takes E.
+    if matches!(t.action, Action::Work { .. }) {
         return;
     }
     // Another player (co-op): the interaction wheel takes E (`crate::coop_social`).

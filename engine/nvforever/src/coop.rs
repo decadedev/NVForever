@@ -817,6 +817,22 @@ impl NpcTrack {
 }
 
 impl Coop {
+    /// FALLOUT RP: the server names player `id` by its character's roleplay name (empty:
+    /// back to the game's names). Its stand-in and every label follow `name`.
+    pub fn rp_rename(&mut self, id: u8, name: &str) {
+        let p = self.peers.entry(id).or_default();
+        if name.is_empty() {
+            p.rp_name = None;
+            if let Some(c) = p.character.clone() {
+                p.name = c;
+            }
+        } else if p.rp_name.as_deref() != Some(name) {
+            info!("rp: player {} goes by {name}", id + 1);
+            p.rp_name = Some(name.to_string());
+            p.name = name.to_string();
+        }
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         self.link.as_ref().is_some_and(Link::is_host)
     }
@@ -1436,6 +1452,9 @@ struct Peer {
     /// Its character's name, once its look brought one: then its `name`, whatever
     /// co-op name it joined with.
     character: Option<String>,
+    /// FALLOUT RP: its roleplay name as the server gives it ([`Coop::rp_rename`]); it wins
+    /// over the co-op and character names.
+    rp_name: Option<String>,
     /// On the host: its actor in this world ([`stand_ins`]).
     actor: Option<FormId>,
     /// Down, as last seen ([`downed`]); drawn anew (standing) on the next frame.
@@ -1908,7 +1927,7 @@ fn take_events(
             }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
-                if !name.is_empty() && p.character.is_none() {
+                if !name.is_empty() && p.character.is_none() && p.rp_name.is_none() {
                     p.name = name;
                 }
                 if is_host {
@@ -1951,7 +1970,7 @@ fn take_events(
                 info!("co-op: player {} is {name}", id + 1);
                 // Once its character's name came (its look), that is its name.
                 let p = coop.peers.entry(id).or_default();
-                if p.character.is_none() {
+                if p.character.is_none() && p.rp_name.is_none() {
                     p.name = name;
                 }
             }
@@ -1981,7 +2000,9 @@ fn take_events(
                 // co-op name it joined with.
                 if !character.is_empty() && p.character.as_deref() != Some(character.as_str()) {
                     info!("co-op: {} is called {character}", label(id, &p.name));
-                    p.name = character.clone();
+                    if p.rp_name.is_none() {
+                        p.name = character.clone();
+                    }
                     p.character = Some(character);
                 }
                 // The link sends the look again now and then: drawn again only when it changed.

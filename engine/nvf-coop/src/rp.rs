@@ -12,6 +12,13 @@
 //!   JSON `{"name"}`): it has no game world of its own for the client to wait for.
 //! - [`kind::SPOT`] server → client: where the character last stood (UTF-8 JSON
 //!   `{"interior","form","feet","yaw"}`), for the client to go back to.
+//! - [`kind::PLACE`] server → client: world objects the server owns (UTF-8 JSON `{"objs":[{"k",
+//!   "b","w","i","p","r","n","v","s"}]}`: key, base form, worldspace or interior, position,
+//!   rotation in radians, name, the work verb, state), for the client to place.
+//! - [`kind::OBJ`] server → client: one object's state changed (`{"k","s"}`; 1 is used up).
+//! - [`kind::WORK`] client → server: the player works an object (`{"k"}`).
+//! - [`kind::PROGRESS`] server → client: how the work goes (`{"k","step","of","text","snd"}`).
+//! - [`kind::ROSTER`] server → client: the players' roleplay names (`{"names":[{"id","name"}]}`).
 //!
 //! Inventory parts: `[kind][serial u32][part u8][parts u8][n u16]` then `n` entries of
 //! `[form u32][count i32]`, little-endian. A serial names one whole inventory; parts of an
@@ -24,6 +31,11 @@ pub mod kind {
     pub const NOTICE: u8 = 0x83;
     pub const SERVER: u8 = 0x84;
     pub const SPOT: u8 = 0x85;
+    pub const PLACE: u8 = 0x86;
+    pub const OBJ: u8 = 0x87;
+    pub const WORK: u8 = 0x88;
+    pub const PROGRESS: u8 = 0x89;
+    pub const ROSTER: u8 = 0x8A;
     pub const FIRST: u8 = 0x80;
     pub const LAST: u8 = 0x8F;
 }

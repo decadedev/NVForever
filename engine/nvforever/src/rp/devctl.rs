@@ -9,13 +9,20 @@
 //!
 //! Verbs: `status` (place, position, heading, the co-op link and every other player it
 //! draws, frame rate), `console` (`args.line`: run on the game's own console, as the test
-//! aid runs lines; the reply holds the lines it said), `quit`.
+//! aid runs lines; the reply holds the lines it said), `quit`; world inspection for
+//! placing content: `look` (what the crosshair's ray meets: point, surface normal, the
+//! reference, its base, type and name), `ground {x, y}` (the first collision straight
+//! down there: the height to stand an object on), `nearby {radius, limit}` (drawn
+//! references around the player, nearest first), `target` (the prompt under the
+//! crosshair); FALLOUT RP: `objects` (the server's world objects and their references
+//! here), `chat {line}` (as if typed), `chatlog`, `work {key}` (one strike, as E would).
 
 use crate::coop::rp_view::{place_text, LinkView};
 use crate::coop::Coop;
 use bevy::app::AppExit;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
-use nvf_play::console::{Console, ConsoleAid, ConsoleCall};
+use nvf_play::console::{Console, ConsoleAid, ConsoleCall, SearchIndex};
 use nvf_play::script::ScriptState;
 use nvf_play::player::Player;
 use nvf_play::Location;
@@ -92,6 +99,44 @@ fn link_json(v: &LinkView) -> Value {
     })
 }
 
+/// What the world tools read besides the request itself.
+#[derive(SystemParam)]
+struct Inspect<'w, 's> {
+    phys: Option<ResMut<'w, nvf_play::phys::PhysState>>,
+    sim: Option<Res<'w, nvf_play::sim::SimState>>,
+    target: Option<Res<'w, nvf_play::activate::Target>>,
+    world: Option<ResMut<'w, super::world::RpWorld>>,
+    chat: Option<Res<'w, super::chat::RpChat>>,
+    index: Option<Res<'w, SearchIndex>>,
+    visuals: Query<'w, 's, (&'static nvf_play::RefVisual, &'static GlobalTransform)>,
+}
+
+/// A form's editor ID, from the console's search index (built the first time the console
+/// opens; none before).
+fn edid_of(index: Option<&SearchIndex>, id: u32) -> Option<String> {
+    index?.ready.as_ref()?.iter().find(|f| f.id.0 == id).and_then(|f| f.edid.clone())
+}
+
+fn ref_json(r: u32, sim: Option<&nvf_play::sim::SimState>, index: Option<&SearchIndex>) -> Value {
+    let base = sim.and_then(|s| s.base_of(r));
+    json!({
+        "ref": format!("{r:08X}"),
+        "base": base.map(|b| format!("{:08X}", b.0)),
+        "edid": base.and_then(|b| edid_of(index, b.0)),
+        "type": base.and_then(|b| sim.and_then(|s| s.forms.sig(b))).map(|g| String::from_utf8_lossy(&g).to_string()),
+        "name": base.and_then(|b| sim.and_then(|s| s.name(b))),
+    })
+}
+
+fn hit_json(h: &fnv_phys::RayHit, sim: Option<&nvf_play::sim::SimState>, index: Option<&SearchIndex>) -> Value {
+    let owner = match h.owner {
+        fnv_phys::Owner::Ref { form_id, .. } | fnv_phys::Owner::Actor { form_id, .. } => ref_json(form_id, sim, index),
+        fnv_phys::Owner::Terrain { x, y } => json!({ "terrain": [x, y] }),
+        fnv_phys::Owner::Character { id } => json!({ "character": id }),
+    };
+    json!({ "point": h.point.map(|c| (c * 10.0).round() / 10.0), "normal": h.normal, "distance": h.distance, "owner": owner })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve(
     mut ch: ResMut<Channel>,
@@ -104,7 +149,9 @@ fn serve(
     mut script: Option<ResMut<ScriptState>>,
     sync: Option<Res<super::sync::RpSync>>,
     mut exit: MessageWriter<AppExit>,
+    inspect: Inspect,
 ) {
+    let Inspect { mut phys, sim, target, mut world, chat, index, visuals } = inspect;
     let dt = time.delta_secs();
     if dt > 0.0 {
         ch.fps = if ch.fps == 0.0 { 1.0 / dt } else { ch.fps * 0.95 + 0.05 / dt };
@@ -178,6 +225,93 @@ fn serve(
             }
             ch.pending = Some(Pending { id, from, since: Instant::now(), frames: 0 });
             return;
+        }
+        "look" => {
+            let (Some(p), Some(ph)) = (player.as_deref(), phys.as_deref_mut()) else {
+                write_atomic(&out, &json!({ "id": id, "ok": false, "error": "no player or physics yet" }));
+                return;
+            };
+            let reach = args.get("reach").and_then(Value::as_f64).unwrap_or(5000.0) as f32;
+            let mut f = fnv_phys::Filter::default();
+            f.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+            let hit = ph.ray(p.eye(), p.look_dir(), reach, f);
+            json!({ "id": id, "ok": true, "eye": p.eye(), "dir": p.look_dir(), "hit": hit.map(|h| hit_json(&h, sim.as_deref(), index.as_deref())) })
+        }
+        "ground" => {
+            let (Some(ph), Some(x), Some(y)) = (phys.as_deref_mut(), args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64)) else {
+                write_atomic(&out, &json!({ "id": id, "ok": false, "error": "ground needs x and y, and physics" }));
+                return;
+            };
+            let from = args.get("from").and_then(Value::as_f64).unwrap_or(20000.0) as f32;
+            let mut f = fnv_phys::Filter::default();
+            f.exclude_layers.insert(fnv_phys::layers::TRIGGER);
+            let hit = ph.ray([x as f32, y as f32, from], [0.0, 0.0, -1.0], 60000.0, f);
+            json!({ "id": id, "ok": hit.is_some(), "z": hit.as_ref().map(|h| h.point[2]), "hit": hit.map(|h| hit_json(&h, sim.as_deref(), index.as_deref())), "error": "nothing below (cell not loaded?)" })
+        }
+        "nearby" => {
+            let Some(p) = player.as_deref() else {
+                write_atomic(&out, &json!({ "id": id, "ok": false, "error": "no player yet" }));
+                return;
+            };
+            let radius = args.get("radius").and_then(Value::as_f64).unwrap_or(1500.0) as f32;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(60) as usize;
+            let mut seen = std::collections::BTreeMap::new();
+            for (r, gt) in &visuals {
+                let at = nvf_play::space::to_game(gt.translation());
+                let d = ((at[0] - p.feet[0]).powi(2) + (at[1] - p.feet[1]).powi(2) + (at[2] - p.feet[2]).powi(2)).sqrt();
+                if d <= radius {
+                    let e = seen.entry(r.0).or_insert((d, at));
+                    if d < e.0 {
+                        *e = (d, at);
+                    }
+                }
+            }
+            let mut all: Vec<_> = seen.into_iter().collect();
+            all.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+            let refs: Vec<Value> = all.into_iter().take(limit).map(|(r, (d, at))| {
+                let mut v = ref_json(r, sim.as_deref(), index.as_deref());
+                v["distance"] = json!((d * 10.0).round() / 10.0);
+                v["at"] = json!(at.map(|c| c.round()));
+                v
+            }).collect();
+            json!({ "id": id, "ok": true, "feet": p.feet, "refs": refs })
+        }
+        "target" => json!({ "id": id, "ok": true, "target": target.as_deref().and_then(|t| t.0.as_ref()).map(|t| json!({
+            "ref": format!("{:08X}", t.form_id), "name": t.name, "action": t.action.label(), "distance": t.distance,
+        })) }),
+        "objects" => match world.as_deref() {
+            Some(w) => json!({ "id": id, "ok": true, "strikes_sent": w.strikes_sent, "objects": w.objs.values().map(|o| json!({
+                "key": o.key, "name": o.name, "base": format!("{:08X}", o.base), "pos": o.pos, "state": o.state, "verb": o.verb,
+                "ref": w.placed.get(&o.key).map(|r| format!("{r:08X}")),
+            })).collect::<Vec<_>>() }),
+            None => json!({ "id": id, "ok": false, "error": "no RP world" }),
+        },
+        "find" => {
+            // Forms by editor ID, name or FormID text (the console's `help` index).
+            let q = args.get("q").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40) as usize;
+            let sig = args.get("type").and_then(Value::as_str).map(str::to_ascii_uppercase);
+            match index.as_deref().and_then(|i| i.ready.as_ref()) {
+                Some(all) => json!({ "id": id, "ok": true, "forms": all.iter().filter(|f| {
+                    sig.as_deref().is_none_or(|t| t.as_bytes() == f.sig)
+                        && (format!("{:08x}", f.id.0).contains(&q)
+                            || f.edid.as_deref().is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+                            || f.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains(&q)))
+                }).take(limit).map(|f| json!({
+                    "form": format!("{:08X}", f.id.0), "type": String::from_utf8_lossy(&f.sig), "edid": f.edid, "name": f.name,
+                })).collect::<Vec<_>>() }),
+                None => json!({ "id": id, "ok": false, "error": "the search index is built when the console first opens: run any console line, then ask again" }),
+            }
+        }
+        "chat" => {
+            let line = args.get("line").and_then(Value::as_str).unwrap_or("");
+            json!({ "id": id, "ok": super::chat::send(coop.as_deref(), line) })
+        }
+        "chatlog" => json!({ "id": id, "ok": true, "open": chat.as_deref().is_some_and(|c| c.open), "lines": chat.as_deref().map(|c| c.lines().map(str::to_string).collect::<Vec<_>>()).unwrap_or_default() }),
+        "work" => {
+            let key = args.get("key").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let ok = world.as_deref_mut().is_some_and(|w| super::world::send_work(w, coop.as_deref(), key));
+            json!({ "id": id, "ok": ok })
         }
         "quit" => {
             write_atomic(&out, &json!({ "id": id, "ok": true }));
