@@ -315,6 +315,13 @@ fn serve(
             json!({ "id": id, "ok": super::chat::send(coop.as_deref(), line) })
         }
         "chatlog" => json!({ "id": id, "ok": true, "open": chat.as_deref().is_some_and(|c| c.open), "lines": chat.as_deref().map(|c| c.lines().map(str::to_string).collect::<Vec<_>>()).unwrap_or_default() }),
+        "voice" => {
+            // Voice chat as this game has it: whether a microphone is open, whether this
+            // player is talking (and on the radio), and who it hears now.
+            let v = crate::coop::voice::state();
+            json!({ "id": id, "ok": true, "on": v.on, "mic": v.mic, "talking": v.talking.is_some(), "radio": v.talking == Some(true),
+                "speaking": v.speaking.iter().map(|(p, radio)| json!({ "id": p, "radio": radio })).collect::<Vec<_>>() })
+        }
         "work" => {
             let key = args.get("key").and_then(Value::as_u64).unwrap_or(0) as u32;
             let ok = world.as_deref_mut().is_some_and(|w| super::world::send_work(w, coop.as_deref(), key));

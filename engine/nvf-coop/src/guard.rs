@@ -88,6 +88,8 @@ pub enum Kind {
     Actors,
     /// A player left a guest's view, from the host only.
     Away,
+    /// A frame of a player's voice, both ways.
+    Voice,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -130,6 +132,8 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Hello => r(10.0, 5.0),
         Kind::Look => r(10.0, 5.0),
         Kind::Bye | Kind::Welcome | Kind::Full | Kind::Who | Kind::Kicked | Kind::Names | Kind::Away => r(10.0, 10.0),
+        // A frame every 20 ms (50 a second), with room for a burst after a stall.
+        Kind::Voice => r(30.0, 60.0),
         Kind::Item(repl_kind::CARRY) => r(60.0, 30.0),
         Kind::Item(repl_kind::LOOSE) => r(20.0, 10.0),
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
@@ -465,6 +469,7 @@ impl Guard {
                 Ok(None)
             }
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),
+            Msg::Voice { frame, tier, .. } => bounded(frame.len() <= crate::net::VOICE_FRAME_MAX && *tier <= 2),
             Msg::Rel { frame, .. } => bounded(frame_fits(frame)),
             Msg::State { state, .. } => {
                 state_bounds(state)?;

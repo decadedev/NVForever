@@ -429,6 +429,31 @@ impl Source for Gain {
     }
 }
 
+/// Interleaved stereo samples at the output's rate, as a source ([`AudioOut::play_samples`]).
+struct Samples<I>(I);
+
+impl<I: Iterator<Item = f32>> Iterator for Samples<I> {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        self.0.next()
+    }
+}
+
+impl<I: Iterator<Item = f32>> Source for Samples<I> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        NonZero::new(CHANNELS).unwrap()
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        NonZero::new(RATE).unwrap()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
 /// Samples pulled per `guarded` panic-boundary call inside [`GuardedSource`]: amortises
 /// `catch_unwind` + thread-local guard overhead 256x without crossing rodio span
 /// boundaries [design].
@@ -659,6 +684,17 @@ impl AudioOut {
     /// The mixer a category's sounds play into.
     pub fn category_mixer(&self, c: SoundCategory) -> &Mixer {
         &self.categories[c.index()]
+    }
+
+    /// Plays `samples` (stereo, interleaved, at the output's rate) into a category's mixer
+    /// until they end: FALLOUT RP's voice chat plays the other players' voices this way,
+    /// as two streams that never end (near voices into Voice, radio into Radio), so the
+    /// settings' sliders set their loudness.
+    pub fn play_samples<I>(&self, c: SoundCategory, samples: I)
+    where
+        I: Iterator<Item = f32> + Send + 'static,
+    {
+        self.category_mixer(c).add(Samples(samples));
     }
 
     /// Drops the device and opens the default one again (`why` goes to the log).
