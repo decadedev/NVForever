@@ -180,6 +180,8 @@ pub(crate) mod leave;
 mod progress;
 mod rejoin;
 mod replication;
+// FALLOUT RP: the development channel's read-only view of the link.
+pub(crate) mod rp_view;
 mod revive;
 mod scene;
 mod social;
@@ -2222,6 +2224,8 @@ fn take_events(
             // For `replication::replicate`.
             // The players' actions (`social`).
             Event::Reliable { id, item } if item.first() == Some(&nvf_coop::action::ACTION) => coop.actions_in.push((id, item)),
+            // FALLOUT RP's items from our server (`crate::rp`).
+            Event::Reliable { id, item } if nvf_coop::rp::is_rp_item(&item) => rp_view::inbox_push(id, item),
             // Shared progress (`progress`).
             Event::Reliable { id, item } if nvf_coop::progress::is_progress_item(&item) => coop.progress.heard.push((id, item)),
             // For `replication::replicate`; a stream started again also sends the host's

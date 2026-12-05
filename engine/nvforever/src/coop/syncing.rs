@@ -127,6 +127,11 @@ pub(super) fn syncing(
         down(&mut st, &mut screen, "the host is gone or the lobby ended");
         return;
     }
+    // FALLOUT RP: our dedicated server has no world of its own to wait for.
+    if super::rp_view::dedicated() {
+        down(&mut st, &mut screen, "the host is a dedicated server");
+        return;
+    }
     screen.0 = true;
     if now - st.since >= GIVE_UP {
         let what = match (st.answered, coop.presence.complete) {

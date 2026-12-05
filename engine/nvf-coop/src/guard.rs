@@ -155,7 +155,7 @@ pub const ITEM_KIND_MAX: u8 = crate::action::ACTION;
 /// through to the game side, whose `crate::repl` and `crate::progress` unpackers read only
 /// their own kinds and ignore the rest].
 pub fn item_kind_known(kind: u8) -> bool {
-    kind <= 0x3F || kind == crate::action::ACTION
+    kind <= 0x3F || kind == crate::action::ACTION || crate::rp::is_rp_item(&[kind])
 }
 /// The longest an emote's clip time can be, seconds [design].
 pub const EMOTE_T_MAX: f32 = 3600.0;

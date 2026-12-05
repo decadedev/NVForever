@@ -102,6 +102,7 @@ mod dismember;
 mod distant_lights;
 mod knockouts;
 mod coop;
+mod rp;
 mod emote_play;
 mod puppet_pipboy;
 mod mate_heads;
@@ -2723,6 +2724,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             let p2_join = args.split_p2.as_deref().and_then(split::p2_join).map(|(at, secret)| split::join_text(at.port(), secret));
             let coop_name = if args.split_p2.is_some() { split::P2_NAME.to_string() } else { "Courier".to_string() };
             app.add_plugins(coop::CoopPlugin(coop::Config { host: args.host, join: p2_join.or_else(|| args.join.clone()), name: coop_name }));
+            // FALLOUT RP (our fork): the development channel and RP systems (rp.rs).
+            app.add_plugins(rp::RpPlugin);
             // Emotes on the player's body and the other players' puppets (emote_play.rs).
             app.add_plugins(emote_play::EmotePlayPlugin);
             // The other players' raised Pip-Boy arm on their puppets (puppet_pipboy.rs).

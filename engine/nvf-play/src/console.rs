@@ -141,6 +141,10 @@ pub struct Console {
     /// The player's Remember Console History tweak: the history is read once from
     /// [`HISTORY_FILE`] in NVForever's folder and written back as lines are entered [design: docs/design/tweaks.md].
     pub remember_history: bool,
+    /// Every line said, as logged (`Console::said_since`), and how many were dropped
+    /// from its front.
+    said: Vec<String>,
+    said_dropped: usize,
     history_loaded: bool,
     /// The player's Console Output File tweak has set the file this session.
     pub auto_output_done: bool,
@@ -237,6 +241,12 @@ impl Console {
         let mut line = line.into();
         let since = CLOCK.get_or_init(std::time::Instant::now).elapsed().as_secs();
         info!("console: {line}");
+        self.said.push(line.clone());
+        if self.said.len() > SCROLLBACK {
+            let extra = self.said.len() - SCROLLBACK;
+            self.said.drain(..extra);
+            self.said_dropped += extra;
+        }
         // The Compress Repeats tweak: a single line said again replaces itself.
         if self.compress_repeats && !line.contains('\n') {
             if let Some((last, n)) = self.repeat.as_mut().filter(|(last, _)| *last == line) {
@@ -274,7 +284,33 @@ impl Console {
 
 /// `NVF_PLAY_TEST_CONSOLE`: (seconds, line), soonest first.
 #[derive(Resource, Default)]
-struct ConsoleAid(Vec<(f32, String)>);
+pub struct ConsoleAid(Vec<(f32, String)>);
+
+impl ConsoleAid {
+    /// Run `line` as soon as the world can open the console (a development channel's
+    /// line, as the test aid's are run).
+    pub fn queue_now(&mut self, line: impl Into<String>) {
+        self.0.push((0.0, line.into()));
+    }
+
+    pub fn pending(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Console {
+    /// How many lines the console has said so far (every reply line, as logged; not
+    /// shortened by Compress Repeats or the scrollback), for a development channel to
+    /// read what a line it ran answered ([`Console::said_since`]).
+    pub fn said_count(&self) -> usize {
+        self.said_dropped + self.said.len()
+    }
+
+    /// The lines said since [`Console::said_count`] was `count` (those still kept).
+    pub fn said_since(&self, count: usize) -> &[String] {
+        self.said.get(count.saturating_sub(self.said_dropped)..).unwrap_or_default()
+    }
+}
 
 /// The statements of a console line: split at `;` outside `"…"`, trimmed, empty ones
 /// left out.

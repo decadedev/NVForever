@@ -1,0 +1,16 @@
+//! FALLOUT RP's additions to the client (our fork of NVForever). Kept in this one module
+//! tree, plugged in with one line in `main.rs`, so rebasing on upstream stays small.
+//! Clean room as the rest of the engine: our own code, written from our own designs.
+
+pub mod devctl;
+pub mod sync;
+
+use bevy::prelude::*;
+
+pub struct RpPlugin;
+
+impl Plugin for RpPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((devctl::DevCtlPlugin, sync::RpSyncPlugin));
+    }
+}

@@ -30,6 +30,8 @@ pub mod progress;
 pub mod reach;
 pub mod rel;
 pub mod repl;
+/// FALLOUT RP's items on the reliable stream (our fork).
+pub mod rp;
 pub mod seam;
 pub mod signal_io;
 pub mod sockets;

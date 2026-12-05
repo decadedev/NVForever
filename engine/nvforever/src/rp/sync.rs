@@ -1,0 +1,233 @@
+//! FALLOUT RP: the character's inventory is the server's (`nvf_coop::rp`).
+//!
+//! - **Server → client.** An `INV_SET` is the whole inventory the server holds. Once the
+//!   world is playable, the difference from the player's own inventory is made up with
+//!   the game's own AddItem / RemoveItem (silent), run on the script frame as console
+//!   lines are, so equipment, weight and the item menus follow as they would for a script.
+//! - **Client → server.** Every [`REPORT_EVERY`], when the player's inventory differs from
+//!   the last one reported (a pickup, a purchase, a use), it goes to the server whole as an
+//!   `INV_REPORT`; the server decides what it keeps (server/mojave-server).
+//! - **Start-up.** A fresh run's own scripts hand out the new-game kit a few seconds in.
+//!   For [`STARTUP_PIN`] after the first inventory of a run, the server's is kept: what
+//!   the start-up adds or takes is undone, never reported (a new character waits it out
+//!   before its first report, so the server adopts the inventory whole).
+//! - **Notices and chat** from the server are shown in the top-left message area.
+//! - **The character's spot.** On joining, the server says where the character last stood;
+//!   once the world is playable the player travels there (behind a loading screen).
+
+use crate::coop::rp_view;
+use crate::coop::Coop;
+use bevy::prelude::*;
+use fnv_sim::FormId;
+use nvf_coop::rp::{self, kind, Assembler};
+use nvf_play::console::ConsoleCall;
+use nvf_play::corner_messages::CornerMessages;
+use nvf_play::loading::TravelRequest;
+use nvf_play::{Location, Travel};
+use nvf_play::script::ScriptState;
+use nvf_play::script_events::Note;
+use nvf_play::sim::SimState;
+use std::time::{Duration, Instant};
+
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+/// How long after a run's first inventory the start-up's own changes are undone.
+const STARTUP_PIN: Duration = Duration::from_secs(30);
+
+#[derive(Resource, Default)]
+pub struct RpSync {
+    assembler: Assembler,
+    /// The server's inventory waiting to be applied (serial, stacks).
+    want: Option<(u32, Vec<(u32, i32)>)>,
+    /// The serial last applied, and the lines still running for it.
+    applied: Option<u32>,
+    reported: Option<Vec<(u32, i32)>>,
+    report_serial: u32,
+    last_report: Option<Instant>,
+    /// Frames to wait after applying before reporting (the lines run on the next frames).
+    settle: u32,
+    /// Where the server says the character last stood, until the player is sent there.
+    spot: Option<Travel>,
+    /// Until when, and to what, the start-up's changes are undone (`None` for a new
+    /// character: nothing to keep, only reports held).
+    pin: Option<(Instant, Option<Vec<(u32, i32)>>)>,
+    /// The run's first inventory has come (the pin is only for the start-up).
+    started: bool,
+}
+
+impl RpSync {
+    pub fn applied_serial(&self) -> Option<u32> {
+        self.applied
+    }
+}
+
+pub struct RpSyncPlugin;
+
+impl Plugin for RpSyncPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<RpSync>().add_systems(Update, sync.in_set(nvf_play::PlaySet::Sync));
+    }
+}
+
+/// The player's own inventory, by form, sorted: only what a player owns (counts above 0).
+fn native(sim: &mut SimState) -> Option<Vec<(u32, i32)>> {
+    let inv = sim.world.inventory_mut(FormId::PLAYER_REF).ok()?;
+    let mut m: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
+    for (f, n) in inv.iter() {
+        if n > 0 {
+            *m.entry(f.0).or_default() += n;
+        }
+    }
+    Some(m.into_iter().collect())
+}
+
+/// Make inventory changes with the game's own silent AddItem / RemoveItem, run on the
+/// script frame as console lines are.
+fn run_changes(st: &mut ScriptState, changes: &[(u32, i32)]) {
+    for (form, d) in changes {
+        let line = if *d > 0 { format!("player.additem {form:08X} {d} 1") } else { format!("player.removeitem {form:08X} {} 1", -d) };
+        st.console.push(ConsoleCall { line, selected: None, active_quest: None });
+    }
+}
+
+/// Text the console reads as one string argument.
+fn quoted(text: &str) -> String {
+    text.chars().map(|c| if c == '"' { '\'' } else { c }).filter(|c| !c.is_control()).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync(
+    mut s: ResMut<RpSync>,
+    loc: Option<Res<Location>>,
+    mut travel: MessageWriter<TravelRequest>,
+    coop: Option<Res<Coop>>,
+    mut sim: Option<ResMut<SimState>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut corner: Option<ResMut<CornerMessages>>,
+    loading: Option<Res<nvf_play::loading::Loading>>,
+) {
+    let Some(coop) = coop else { return };
+    for (_, item) in rp_view::inbox_take() {
+        match item.first().copied() {
+            Some(kind::INV_SET) => {
+                if let Some((serial, stacks)) = s.assembler.take(&item) {
+                    info!("rp: the server's inventory {serial}: {} stacks", stacks.len());
+                    s.want = Some((serial, stacks));
+                }
+            }
+            Some(kind::NOTICE) | Some(kind::CHAT) => {
+                if let Some((k, text)) = rp::decode_text(&item) {
+                    let shown = if k == kind::CHAT { serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("line").and_then(|l| l.as_str()).map(str::to_string)).unwrap_or(text) } else { text };
+                    info!("rp: {} {shown}", if k == kind::CHAT { "chat" } else { "notice" });
+                    if let Some(c) = corner.as_deref_mut() {
+                        c.push(Note::from(shown));
+                    }
+                }
+            }
+            Some(kind::SPOT) => {
+                let Some(v) = rp::decode_text(&item).and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
+                let form = v.get("form").and_then(|f| f.as_u64()).unwrap_or(0) as u32;
+                let interior = v.get("interior").and_then(|i| i.as_bool()).unwrap_or(false);
+                let feet: Vec<f32> = v.get("feet").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default();
+                let yaw = v.get("yaw").and_then(|y| y.as_f64()).unwrap_or(0.0) as f32;
+                if form != 0 && feet.len() == 3 {
+                    let (world, interior) = if interior { (None, Some(form)) } else { (Some(form), None) };
+                    s.spot = Some(Travel { world, interior, feet: [feet[0], feet[1], feet[2]], heading_deg: yaw.to_degrees(), pitch_deg: None });
+                }
+            }
+            _ => {}
+        }
+    }
+    let joined = coop.rp_view().id.is_some();
+    if !joined || loading.as_deref().is_some_and(|l| l.active()) {
+        return;
+    }
+    let (Some(sim), Some(st)) = (sim.as_deref_mut(), script.as_deref_mut()) else { return };
+    if st.rt.is_none() {
+        return;
+    }
+    if let Some(t) = s.spot.take() {
+        let here = loc.as_deref().map(|l| (l.interior, l.world));
+        let same_place = here.is_some_and(|(i, w)| match t.interior {
+            Some(c) => i == Some(c),
+            None => i.is_none() && t.world == Some(w),
+        });
+        info!("rp: back to the character's spot {:?} {:?} {:?}{}", t.world, t.interior, t.feet, if same_place { " (same place)" } else { "" });
+        travel.write(TravelRequest(t));
+        return;
+    }
+    if let Some((serial, want)) = s.want.take() {
+        if serial == 0 {
+            // A new character: the server has no inventory yet and takes this one.
+            info!("rp: the server asks for this character's inventory");
+            s.applied = Some(0);
+            s.reported = None;
+            s.last_report = None;
+            if !s.started {
+                s.started = true;
+                s.pin = Some((Instant::now() + STARTUP_PIN, None));
+            }
+            return;
+        }
+        let Some(have) = native(sim) else {
+            s.want = Some((serial, want));
+            return;
+        };
+        let changes = rp::diff(&have, &want);
+        run_changes(st, &changes);
+        info!("rp: applying the server's inventory {serial}: {} changes", changes.len());
+        s.applied = Some(serial);
+        if !s.started {
+            s.started = true;
+            s.pin = Some((Instant::now() + STARTUP_PIN, Some(want.clone())));
+        }
+        s.reported = Some(want);
+        s.settle = 3;
+        return;
+    }
+    if s.settle > 0 {
+        s.settle -= 1;
+        return;
+    }
+    // Nothing reported until the server's inventory came and was applied: a fresh
+    // client's own starting items are not the character's.
+    if s.applied.is_none() || !st.console.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    if s.last_report.is_some_and(|t| now.duration_since(t) < REPORT_EVERY) {
+        return;
+    }
+    s.last_report = Some(now);
+    let Some(have) = native(sim) else { return };
+    if let Some((until, keep)) = s.pin.clone() {
+        if now >= until {
+            info!("rp: start-up over: inventory changes are reported from now on");
+            s.pin = None;
+        } else {
+            if let Some(keep) = keep.filter(|k| *k != have) {
+                let changes = rp::diff(&have, &keep);
+                run_changes(st, &changes);
+                info!("rp: undid {} start-up change(s) to the character's inventory", changes.len());
+                s.settle = 3;
+            }
+            return;
+        }
+    }
+    if s.reported.as_ref() == Some(&have) {
+        return;
+    }
+    s.report_serial = s.report_serial.wrapping_add(1);
+    let serial = s.report_serial;
+    let parts = rp::encode_inventory(kind::INV_REPORT, serial, &have);
+    if parts.into_iter().all(|p| coop.rp_send(p)) {
+        info!("rp: reported the inventory to the server ({} stacks)", have.len());
+        s.reported = Some(have);
+    }
+}
+
+/// Send a chat line typed by the player (`/me waves`, or plain speech) to the server.
+#[allow(dead_code)]
+pub fn send_chat(coop: &Coop, line: &str) -> bool {
+    let v = serde_json::json!({ "line": quoted(line) });
+    coop.rp_send(rp::encode_text(kind::CHAT, &v.to_string()))
+}
