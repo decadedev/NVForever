@@ -68,8 +68,10 @@ pub const TAG: usize = 16;
 pub const OVERHEAD: usize = 4 + 1 + 1 + 4 + 8 + TAG;
 /// Nonces a session takes out of order.
 pub const WINDOW: u64 = 2048;
-/// Handshakes the host keeps waiting for message 3; past this the oldest goes.
-const PENDING_MAX: usize = 64;
+/// Handshakes the host keeps waiting for message 3; past this the oldest goes [design: a
+/// full dedicated server's guests all coming back at once after a restart; at 64, 250
+/// guests pushed each other's handshakes out and took seconds to get in].
+const PENDING_MAX: usize = 256;
 /// A handshake not finished in this long is dropped.
 const PENDING_FOR: Duration = Duration::from_secs(10);
 /// A session that heard nothing for this long is dropped (longer than `net::GRACE`).

@@ -142,7 +142,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
 /// Token buckets kept, at most, one per sender address and kind [design: the guests' and
 /// whoever else is knocking, room for a dedicated server's [`crate::net::MAX_PEERS`] guests
 /// with several kinds each; the bucket heard from least lately goes first].
-pub const BUCKETS_MAX: usize = 1024;
+pub const BUCKETS_MAX: usize = 4096;
 /// The world's bounds for a player's feet, game units [design: far past any worldspace's
 /// cells, which span tens of thousands of units].
 pub const WORLD_XY: f32 = 1_000_000.0;
