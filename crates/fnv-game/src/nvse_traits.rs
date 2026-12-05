@@ -480,7 +480,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                 // the parts are packed unmasked as R + G·256 + B·65536 and read back as
                 // bytes, the rest carried into B (100999999 reads 100232002).
                 let raw = num(args, 3, -1.0);
-                if !raw.is_finite() || raw < 0.0 || raw > 255_255_255.0 {
+                if !raw.is_finite() || !(0.0..=255_255_255.0).contains(&raw) {
                     return Some(Ok(zero));
                 }
                 let v = raw as i64;
