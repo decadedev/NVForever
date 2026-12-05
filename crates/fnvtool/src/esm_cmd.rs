@@ -39,6 +39,7 @@ pub fn run(cmd: EsmCmd) -> anyhow::Result<Value> {
             Ok(v)
         }
         EsmCmd::EditMove { plugins, schema, refs, dx, out } => edit_move(&plugins, &Schema::load_dir(schema)?, &refs, dx, &out),
+        EsmCmd::WriteRecords { plugins, schema, records, out } => write_records(&plugins, &Schema::load_dir(schema)?, &records, &out),
         EsmCmd::EncodeCheck { plugins, schema, max_rows } => encode_check(&plugins, &Schema::load_dir(schema)?, max_rows),
         EsmCmd::Decode { plugin, schema, formid: want_fid, edid } => {
             let schema = Schema::load_dir(schema)?;
@@ -421,6 +422,51 @@ fn encode_check(plugins: &[std::path::PathBuf], schema: &Schema, max_rows: usize
     }))
 }
 
+/// `esm write-records`: the plugin of a `fnv.records/1` file, written to `out` and read back.
+fn write_records(paths: &[std::path::PathBuf], schema: &Schema, records: &Path, out: &Path) -> anyhow::Result<Value> {
+    use fnv_esm::base_records::parse_records_file;
+    use fnv_esm::edit::{new_record_load_ids, write_plugin, NewPlugin, NewRef};
+    // Never into a folder a plugin is read from (the game's Data) or the game's own
+    // folders (fnv_install::guard_write).
+    let out_dir = std::fs::canonicalize(out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))).with_context(|| format!("{}: its folder does not exist", out.display()))?;
+    for p in paths {
+        let dir = std::fs::canonicalize(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+        if out_dir.starts_with(&dir) {
+            bail!("{}: refusing to write into {}, where {} is read from", out.display(), dir.display(), p.display());
+        }
+    }
+    fnv_install::guard_write(out, None)?;
+    let text = std::fs::read_to_string(records).with_context(|| records.display().to_string())?;
+    let file = parse_records_file(&serde_json::from_str(&text).with_context(|| records.display().to_string())?).map_err(|e| anyhow::anyhow!("{}: {e}", records.display()))?;
+    let plugins: Vec<Plugin> = paths.iter().map(Plugin::open).collect::<Result<_, _>>()?;
+    let lo = LoadOrder::new(&plugins)?;
+    let name = out.file_name().context("no file name")?.to_string_lossy().into_owned();
+    let np = NewPlugin { name: name.clone(), author: file.author, description: file.description, records: file.records };
+    let ids = new_record_load_ids(&lo, &np);
+    let by_edid: std::collections::HashMap<String, u32> = np.records.iter().zip(&ids).filter_map(|(r, &id)| Some((r.edid()?.to_ascii_lowercase(), id))).collect();
+    let mut refs = Vec::with_capacity(file.refs.len());
+    for (i, r) in file.refs.iter().enumerate() {
+        let base = match r.base.strip_prefix('@') {
+            Some(n) => *by_edid.get(&n.to_ascii_lowercase()).with_context(|| format!("ref {i}: no record named {n:?} in this input"))?,
+            None => fnv_esm::base_records::parse_formid(&r.base).map_err(|e| anyhow::anyhow!("ref {i}: {e}"))?,
+        };
+        refs.push(NewRef { base, cell: r.cell, pos: r.pos, rot: r.rot });
+    }
+    let w = write_plugin(&lo, schema, &np, &[], &refs).map_err(anyhow::Error::msg)?;
+    std::fs::write(out, &w.bytes)?;
+    // Read back: the file must parse.
+    Plugin::open(out).with_context(|| format!("{} was written but does not read back", out.display()))?;
+    Ok(json!({
+        "schema": "fnv.esm.write_records/1",
+        "out": out.display().to_string(),
+        "bytes": w.bytes.len(),
+        "masters": w.masters,
+        "records": np.records.iter().zip(&w.record_load_ids).map(|(r, id)| json!({"edid": r.edid(), "form_id": formid_str(*id)})).collect::<Vec<_>>(),
+        "refs": w.new_load_ids.iter().map(|id| formid_str(*id)).collect::<Vec<_>>(),
+        "warnings": w.warnings,
+    }))
+}
+
 fn edit_move(paths: &[std::path::PathBuf], schema: &Schema, refs: &[u32], dx: f32, out: &Path) -> anyhow::Result<Value> {
     use fnv_esm::edit::{write_placements, NewPlugin, Placement};
     let plugins: Vec<Plugin> = paths.iter().map(Plugin::open).collect::<Result<_, _>>()?;
@@ -436,4 +482,54 @@ fn edit_move(paths: &[std::path::PathBuf], schema: &Schema, refs: &[u32], dx: f3
     let w = write_placements(&lo, schema, &NewPlugin { name, ..Default::default() }, &edits).map_err(anyhow::Error::msg)?;
     std::fs::write(out, &w.bytes)?;
     Ok(json!({"out": out.display().to_string(), "bytes": w.bytes.len(), "masters": w.masters, "references": w.references, "warnings": w.warnings}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fnv_esm::raw::{write_nodes, Group, GroupHeader, Node, Record, RecordHeader, Subrecord};
+
+    fn record(sig: &[u8; 4], form_id: u32, subs: &[(&[u8; 4], &[u8])]) -> Node {
+        let subs: Vec<Subrecord> = subs.iter().map(|(s, d)| Subrecord { sig: **s, data: d.to_vec(), extended: false }).collect();
+        let raw = write_subrecords(&subs);
+        Node::Record(Record { header: RecordHeader { sig: *sig, data_size: raw.len() as u32, flags: 0, form_id, vc_info: 0, form_version: 15, vc_info2: 0 }, raw: raw.into(), offset: 0 })
+    }
+
+    /// A synthetic master (no game data): a header and one SOUN.
+    fn master() -> Vec<u8> {
+        let hedr = [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat();
+        let soun = Group { header: GroupHeader { size: 0, label: *b"SOUN", group_type: 0, stamp: 0, unknown1: 0, version: 0, unknown2: 0 }, children: vec![record(b"SOUN", 0x0B00, &[(b"EDID", b"Clink\0")])], offset: 0 };
+        let mut out = Vec::new();
+        write_nodes(&[record(b"TES4", 0, &[(b"HEDR", &hedr)]), Node::Group(soun)], &mut out);
+        out
+    }
+
+    #[test]
+    fn write_records_writes_outside_the_data_folder_and_reads_back() {
+        let root = std::env::temp_dir().join(format!("fnvtool-write-records-{}", std::process::id()));
+        let data = root.join("Data");
+        let outdir = root.join("out");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::write(data.join("Base.esm"), master()).unwrap();
+        let recs = root.join("records.json");
+        std::fs::write(
+            &recs,
+            r#"{"format": "fnv.records/1", "author": "test",
+                "records": [{"sig": "MISC", "subrecords": [{"sig": "EDID", "value": "RPKey"}, {"sig": "YNAM", "value": "0x00000B00"},
+                             {"sig": "DATA", "value": {"value": 1, "weight": 0.1}}]}]}"#,
+        )
+        .unwrap();
+        let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let plugins = [data.join("Base.esm")];
+        // Into the folder the masters are read from: refused.
+        assert!(write_records(&plugins, &schema, &recs, &data.join("RP.esp")).unwrap_err().to_string().contains("refusing"));
+        let out = outdir.join("RP.esp");
+        let v = write_records(&plugins, &schema, &recs, &out).unwrap();
+        assert_eq!(v["masters"], json!(["Base.esm"]));
+        assert_eq!(v["records"][0], json!({"edid": "RPKey", "form_id": "0x01000800"}));
+        let p = Plugin::open(&out).unwrap();
+        assert_eq!(p.header.author.as_deref(), Some("test"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

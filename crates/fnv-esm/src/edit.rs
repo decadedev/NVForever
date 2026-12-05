@@ -31,15 +31,22 @@
 //!   (DATA 0, as every shipped master [observed]), and ONAM: the overridden master records
 //!   that sit in temporary children groups, the set every shipped add-on lists [observed:
 //!   esm.md].
+//! - **Base records** ([`NewPlugin::records`], [`crate::base_records`], design notes
+//!   `docs/design/plugin-records.md`): new ones get the plugin's own index and object IDs
+//!   from the next object ID on, before the new references; overrides keep their FormID.
+//!   Each goes in the top group of its type [documented: esm.md group types], the top
+//!   groups in the order the masters have them.
 
-use crate::decode::{decode_sub, DecodeCtx, SubStatus};
-use crate::encode::{encode_sub, encode_type_mapped};
+use crate::base_records::{HeaderFlags, NewRecord, RecordBase, SubEdit};
+use crate::decode::{decode_sub, decode_type, DecodeCtx, SubStatus};
+use crate::encode::{encode_sub, encode_type_mapped, encode_type_named};
 use crate::loadorder::LoadOrder;
 use crate::raw::{group_type, record_flags, visit_records, write_nodes, write_subrecords, Group, GroupHeader, Node, Record, RecordHeader, Subrecord};
 use crate::schema::Schema;
 use bytes::Bytes;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A placed reference (load-order FormID) at a new place: game units, radians.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -76,6 +83,9 @@ pub struct NewPlugin {
     pub name: String,
     pub author: Option<String>,
     pub description: Option<String>,
+    /// Base records the plugin adds or overrides; new ones take their object IDs before
+    /// [`write_plugin`]'s new references.
+    pub records: Vec<NewRecord>,
 }
 
 /// A written plugin.
@@ -91,7 +101,58 @@ pub struct Written {
     /// The same references' load-order FormIDs, once the plugin loads where it already
     /// is, or after the others.
     pub new_load_ids: Vec<u32>,
+    /// The FormIDs of [`NewPlugin::records`], in order, in the file's own numbering.
+    pub record_ids: Vec<u32>,
+    /// The same records' load-order FormIDs (as [`new_record_load_ids`] gives them).
+    pub record_load_ids: Vec<u32>,
     pub warnings: Vec<String>,
+}
+
+/// Record types that live in a group below a cell, worldspace or topic, or are the
+/// header: not written as base records [documented: esm.md group types].
+const NOT_BASE: &[&[u8; 4]] = &[b"TES4", b"GRUP", b"CELL", b"WRLD", b"REFR", b"ACHR", b"ACRE", b"PGRE", b"PMIS", b"PBEA", b"PFLA", b"PCBE", b"NAVM", b"LAND", b"INFO"];
+
+/// The plugin's place in `lo` (when loaded), its masters' count and the first object ID
+/// it gives out.
+fn numbering(lo: &LoadOrder, plugin: &NewPlugin) -> (Option<usize>, usize, u32) {
+    let own = lo.plugins.iter().position(|p| p.name.eq_ignore_ascii_case(&plugin.name));
+    let next = own.map_or(FIRST_OBJECT_ID, |pi| lo.plugins[pi].header.next_object_id.max(FIRST_OBJECT_ID));
+    (own, own.unwrap_or(lo.plugins.len()), next)
+}
+
+/// The load-order FormIDs [`write_plugin`] gives `plugin.records` (an override keeps its
+/// own), once the plugin loads where it already is, or after the others. The new
+/// references are numbered on from the last new record.
+pub fn new_record_load_ids(lo: &LoadOrder, plugin: &NewPlugin) -> Vec<u32> {
+    let (_, n_masters, mut next) = numbering(lo, plugin);
+    plugin
+        .records
+        .iter()
+        .map(|r| match r.base {
+            RecordBase::Override(id) => id,
+            RecordBase::New | RecordBase::Template(_) => {
+                next += 1;
+                ((n_masters as u32) << 24) | (next - 1)
+            }
+        })
+        .collect()
+}
+
+/// Merge `patch` into `old`: objects field by field, anything else replaced.
+fn merge(old: &mut Value, patch: &Value) {
+    match (old, patch) {
+        (Value::Object(o), Value::Object(p)) => {
+            for (k, v) in p {
+                match o.get_mut(k) {
+                    Some(ov) => merge(ov, v),
+                    None => {
+                        o.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (o, p) => *o = p.clone(),
+    }
 }
 
 /// Group types whose label is a FormID [documented: esm.md group types].
@@ -126,7 +187,9 @@ impl Writer<'_, '_> {
     fn new_local(&self, global: u32) -> Result<u32, String> {
         let t = (global >> 24) as usize;
         let low = global & 0x00FF_FFFF;
-        if Some(t) == self.own {
+        // The plugin's own: where it loads, or after the others when it is not loaded yet
+        // (its new base records, numbered by `new_record_load_ids`).
+        if Some(t) == self.own || self.own.is_none() && t == self.n_masters {
             Ok((self.own_index << 24) | low)
         } else if t < self.n_masters {
             self.used.borrow_mut().insert(t);
@@ -158,6 +221,13 @@ impl Writer<'_, '_> {
 
     /// Plugin `pi`'s record `r`, copied with its FormIDs remapped.
     fn copy(&mut self, pi: usize, r: &Record) -> Result<(RecordHeader, Vec<Subrecord>), String> {
+        let out = self.copy_subs(pi, r)?;
+        let header = RecordHeader { flags: r.header.flags & !record_flags::COMPRESSED, form_id: self.remap(pi, r.header.form_id)?, ..r.header.clone() };
+        Ok((header, out))
+    }
+
+    /// Plugin `pi`'s record `r`'s subrecords, one for one, with their FormIDs remapped.
+    fn copy_subs(&mut self, pi: usize, r: &Record) -> Result<Vec<Subrecord>, String> {
         let subs = r.subrecords().map_err(|e| e.to_string())?;
         let identity = self.identity(pi);
         let mut out = Vec::with_capacity(subs.len());
@@ -197,8 +267,171 @@ impl Writer<'_, '_> {
                 }
             }
         }
-        let header = RecordHeader { flags: r.header.flags & !record_flags::COMPRESSED, form_id: self.remap(pi, r.header.form_id)?, ..r.header.clone() };
-        Ok((header, out))
+        Ok(out)
+    }
+
+    /// Plugin `pi`'s subrecord `s` of a `rec` record, decoded with its FormIDs in
+    /// load-order numbering; `None` when the schema does not decode it exactly.
+    fn load_order_value(&self, pi: usize, rec: &[u8; 4], s: &Subrecord) -> Option<Value> {
+        let def = self.schema.lookup(rec, &s.sig)?;
+        let d = decode_sub(rec, s, &mut DecodeCtx { schema: self.schema, on_formid: None });
+        let v = d.value.filter(|_| d.status == SubStatus::Ok)?;
+        let mut bytes = Vec::with_capacity(s.data.len());
+        encode_type_mapped(&def.ty, &v, self.schema, &mut bytes, &mut |id| if id == 0 { 0 } else { self.lo.to_global(pi, id).unwrap_or(id) }).ok()?;
+        if bytes.len() != s.data.len() {
+            return None;
+        }
+        decode_type(&def.ty, &mut fnv_util::Cursor::new(&bytes), &mut DecodeCtx { schema: self.schema, on_formid: None }).ok()
+    }
+
+    /// The bytes of subrecord `sig` of a `rec` record holding `v` (load-order FormIDs, or
+    /// `@Name` from `names`), numbered for the new file.
+    fn encode_new(&self, rec: &[u8; 4], sig: &[u8; 4], v: &Value, names: &HashMap<String, u32>) -> Result<Vec<u8>, String> {
+        let ctx = || format!("{} {}", fnv_util::tag_str(rec), fnv_util::tag_str(sig));
+        let def = self.schema.lookup(rec, sig).ok_or_else(|| format!("{}: the schema does not describe it (give its bytes as \"hex\")", ctx()))?;
+        let mut errs = Vec::new();
+        let mut out = Vec::new();
+        encode_type_named(
+            &def.ty,
+            v,
+            self.schema,
+            &mut out,
+            &mut |id| {
+                if id == 0 {
+                    return 0;
+                }
+                self.new_local(id).unwrap_or_else(|e| {
+                    errs.push(e);
+                    id
+                })
+            },
+            &mut |n| names.get(&n.to_ascii_lowercase()).copied(),
+        )
+        .map_err(|e| format!("{}: {e}", ctx()))?;
+        match errs.into_iter().next() {
+            Some(e) => Err(format!("{}: {e}", ctx())),
+            None => Ok(out),
+        }
+    }
+
+    /// One given subrecord of base record `rec` (`old`: the subrecord it replaces, in
+    /// plugin `pi`'s numbering, for a merge).
+    fn edit_sub(&mut self, rec: &[u8; 4], e: &SubEdit, old: Option<(usize, &Subrecord)>, names: &HashMap<String, u32>) -> Result<Subrecord, String> {
+        match e {
+            SubEdit::Value { sig, value, merge: m } => {
+                let value = match old {
+                    Some((pi, o)) if *m && value.is_object() => {
+                        let mut v = self.load_order_value(pi, rec, o).ok_or_else(|| {
+                            format!("{} {}: the old subrecord does not decode exactly, so fields cannot be merged into it; give the whole value with \"merge\": false", fnv_util::tag_str(rec), fnv_util::tag_str(sig))
+                        })?;
+                        merge(&mut v, value);
+                        v
+                    }
+                    _ => value.clone(),
+                };
+                Ok(Subrecord { sig: *sig, data: self.encode_new(rec, sig, &value, names)?, extended: false })
+            }
+            SubEdit::Raw { sig, data } => {
+                // Its FormIDs are unknown: keep every master, as for a copied subrecord the
+                // schema does not decode.
+                self.opaque = true;
+                Ok(Subrecord { sig: *sig, data: data.clone(), extended: false })
+            }
+            SubEdit::Remove { sig } => Err(format!("{}: nothing to remove {} from (a new record holds only what is given)", fnv_util::tag_str(rec), fnv_util::tag_str(sig))),
+        }
+    }
+
+    /// Base record `n`, written under `form_id` (the new file's numbering).
+    fn base_record(&mut self, n: &NewRecord, form_id: u32, form_version: u16, names: &HashMap<String, u32>) -> Result<Record, String> {
+        // The record started from: its plugin and subrecords (as they are, and copied).
+        let (sig, flags, version, start) = match n.base {
+            RecordBase::New => (n.sig.ok_or("a new record needs its sig")?, 0, form_version, None),
+            RecordBase::Override(g) | RecordBase::Template(g) => {
+                let d = *self.lo.index.get(&g).and_then(|v| v.last()).ok_or_else(|| format!("{g:08X} is not in the load order"))?;
+                let r = self.lo.records[d.plugin as usize][d.ordinal as usize];
+                if let Some(s) = n.sig.filter(|s| *s != r.header.sig) {
+                    return Err(format!("{g:08X} is a {}, not a {}", r.sig_str(), fnv_util::tag_str(&s)));
+                }
+                let start = if n.replace {
+                    None
+                } else {
+                    let source = r.subrecords().map_err(|e| e.to_string())?;
+                    let copied = self.copy_subs(d.plugin as usize, r)?;
+                    Some((d.plugin as usize, source, copied))
+                };
+                (r.header.sig, r.header.flags & !record_flags::COMPRESSED, r.header.form_version, start)
+            }
+        };
+        let what = format!("{} {form_id:08X}", fnv_util::tag_str(&sig));
+        if NOT_BASE.contains(&&sig) {
+            return Err(format!("{what}: this record type is not written as a base record"));
+        }
+        let flags = match &n.flags {
+            None => flags,
+            Some(HeaderFlags::Value(v)) => *v,
+            Some(HeaderFlags::Names(fl)) => {
+                let mut v = 0;
+                for name in fl {
+                    v |= self.schema.header_flag(&sig, name).ok_or_else(|| format!("{what}: the schema names no header flag {name:?} for this type"))?;
+                }
+                v
+            }
+        };
+        let mut out = Vec::new();
+        match start {
+            None => {
+                for e in &n.subrecords {
+                    out.push(self.edit_sub(&sig, e, None, names).map_err(|e| format!("{form_id:08X} {e}"))?);
+                }
+            }
+            Some((pi, source, copied)) => {
+                let removed: BTreeSet<[u8; 4]> = n.subrecords.iter().filter(|e| matches!(e, SubEdit::Remove { .. })).map(SubEdit::sig).collect();
+                // The given subrecords by signature, in the order first given.
+                let mut given: Vec<([u8; 4], Vec<&SubEdit>)> = Vec::new();
+                for e in n.subrecords.iter().filter(|e| !matches!(e, SubEdit::Remove { .. })) {
+                    if removed.contains(&e.sig()) {
+                        return Err(format!("{what}: {} is both given and removed", fnv_util::tag_str(&e.sig())));
+                    }
+                    match given.iter_mut().find(|(s, _)| *s == e.sig()) {
+                        Some((_, v)) => v.push(e),
+                        None => given.push((e.sig(), vec![e])),
+                    }
+                }
+                // Where a signature is given, all its subrecords are replaced by the given
+                // ones at the place of the first; the rest stay; new ones go at the end.
+                let mut order: Vec<Result<Subrecord, [u8; 4]>> = Vec::new();
+                for (src, c) in source.iter().zip(copied) {
+                    if removed.contains(&src.sig) {
+                        continue;
+                    }
+                    if given.iter().any(|(g, _)| *g == src.sig) {
+                        if !order.contains(&Err(src.sig)) {
+                            order.push(Err(src.sig));
+                        }
+                        continue;
+                    }
+                    order.push(Ok(c));
+                }
+                for (g, _) in &given {
+                    if !order.contains(&Err(*g)) {
+                        order.push(Err(*g));
+                    }
+                }
+                for o in order {
+                    match o {
+                        Ok(c) => out.push(c),
+                        Err(s) => {
+                            let olds: Vec<&Subrecord> = source.iter().filter(|o| o.sig == s).collect();
+                            let edits = &given.iter().find(|(g, _)| *g == s).expect("a given signature").1;
+                            for (k, e) in edits.iter().enumerate() {
+                                out.push(self.edit_sub(&sig, e, olds.get(k).map(|o| (pi, *o)), names).map_err(|e| format!("{form_id:08X} {e}"))?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(record(RecordHeader { sig, data_size: 0, flags, form_id, vc_info: 0, form_version: version, vc_info2: 0 }, &out))
     }
 
     /// The winning record of load-order FormID `global`, copied.
@@ -345,8 +578,7 @@ struct Pass {
 }
 
 fn write_with(lo: &LoadOrder, schema: &Schema, plugin: &NewPlugin, edits: &[Placement], new: &[NewRef], keep: Option<Vec<Option<u32>>>, decode_all: bool) -> Result<Pass, String> {
-    let own = lo.plugins.iter().position(|p| p.name.eq_ignore_ascii_case(&plugin.name));
-    let n_masters = own.unwrap_or(lo.plugins.len());
+    let (own, n_masters, first_id) = numbering(lo, plugin);
     let own_index = keep.as_ref().map_or(n_masters, |k| k.iter().flatten().count()) as u32;
     let mut w = Writer { lo, schema, own, n_masters, keep, own_index, decode_all, used: RefCell::new(BTreeSet::new()), opaque: false, warnings: Vec::new() };
     // Each reference's winning definition, by plugin.
@@ -393,9 +625,37 @@ fn write_with(lo: &LoadOrder, schema: &Schema, plugin: &NewPlugin, edits: &[Plac
             written += 1;
         }
     }
-    // New references, numbered on from the plugin's next object ID.
     let form_version = lo.plugins.first().map_or(15, |p| p.header_record().header.form_version);
-    let mut next = own.map_or(FIRST_OBJECT_ID, |pi| lo.plugins[pi].header.next_object_id.max(FIRST_OBJECT_ID));
+    // Base records: new ones numbered from the plugin's next object ID, each in the top
+    // group of its type. `@Name` finds a record of this input by its Editor ID.
+    let record_load_ids = new_record_load_ids(lo, plugin);
+    let mut names: HashMap<String, u32> = HashMap::new();
+    for (r, &id) in plugin.records.iter().zip(&record_load_ids) {
+        if let Some(e) = r.edid() {
+            if names.insert(e.to_ascii_lowercase(), id).is_some() {
+                return Err(format!("two records of this input have the Editor ID {e:?}"));
+            }
+        }
+    }
+    let mut next = first_id;
+    let mut record_ids = Vec::with_capacity(plugin.records.len());
+    for (r, &global) in plugin.records.iter().zip(&record_load_ids) {
+        if !matches!(r.base, RecordBase::Override(_)) {
+            if next > 0x00FF_FFFF {
+                return Err("the plugin has no object IDs left".into());
+            }
+            next += 1;
+        }
+        let form_id = w.new_local(global)?;
+        if record_ids.contains(&form_id) {
+            return Err(format!("{global:08X} is written twice"));
+        }
+        let rec = w.base_record(r, form_id, form_version, &names)?;
+        let top = GroupHeader { size: 0, label: rec.header.sig, group_type: group_type::TOP, stamp: 0, unknown1: 0, version: 0, unknown2: 0 };
+        insert(&mut root, &[(top, None)], rec);
+        record_ids.push(form_id);
+    }
+    // New references, numbered on from there.
     let mut new_ids = Vec::with_capacity(new.len());
     let mut new_load_ids = Vec::with_capacity(new.len());
     for n in new {
@@ -415,10 +675,21 @@ fn write_with(lo: &LoadOrder, schema: &Schema, plugin: &NewPlugin, edits: &[Plac
         insert(&mut root, &chain, record(header, &subs));
         new_ids.push(form_id);
     }
-    // The top groups in the masters' order: cells before worldspaces.
+    // The top groups in the order the masters have them (cells before worldspaces in the
+    // shipped masters [observed: esm.md]); a type none of them has goes after, cells first.
+    let mut tops: Vec<[u8; 4]> = Vec::new();
+    for p in &lo.plugins[..n_masters] {
+        for n in &p.nodes {
+            if let Node::Group(g) = n {
+                if g.header.group_type == group_type::TOP && !tops.contains(&g.header.label) {
+                    tops.push(g.header.label);
+                }
+            }
+        }
+    }
     root.sort_by_key(|n| match n {
-        Node::Group(g) if &g.header.label == b"CELL" => 0,
-        _ => 1,
+        Node::Group(g) => (tops.iter().position(|t| *t == g.header.label).unwrap_or(usize::MAX), &g.header.label != b"CELL"),
+        Node::Record(_) => (usize::MAX, true),
     });
     let masters: Vec<String> = lo.plugins[..n_masters].iter().enumerate().filter(|(i, _)| w.keep.as_ref().is_none_or(|k| k[*i].is_some())).map(|(_, p)| p.name.clone()).collect();
     let mut subs = vec![Subrecord {
@@ -442,7 +713,7 @@ fn write_with(lo: &LoadOrder, schema: &Schema, plugin: &NewPlugin, edits: &[Plac
     write_nodes(&[Node::Record(tes4)], &mut bytes);
     write_nodes(&root, &mut bytes);
     let used = w.used.take();
-    Ok(Pass { written: Written { bytes, masters, references: written, new_ids, new_load_ids, warnings: w.warnings }, used, opaque: w.opaque })
+    Ok(Pass { written: Written { bytes, masters, references: written, new_ids, new_load_ids, record_ids, record_load_ids, warnings: w.warnings }, used, opaque: w.opaque })
 }
 
 #[cfg(test)]
@@ -523,7 +794,7 @@ mod tests {
             // The add-on's own reference: load-order index 2, its file's index 1.
             Placement { form_id: 0x0200_0005, pos: [9.0, 0.0, 0.0], rot: [0.0; 3], disabled: false },
         ];
-        let out = write_placements(&lo, &s, &NewPlugin { name: "Edits.esp".into(), author: Some("me".into()), description: None }, &edits).unwrap();
+        let out = write_placements(&lo, &s, &NewPlugin { name: "Edits.esp".into(), author: Some("me".into()), ..Default::default() }, &edits).unwrap();
         // Nothing refers to Other.esm: it is dropped, and the add-on becomes the second master.
         assert_eq!(out.masters, ["Base.esm", "Addon.esm"]);
         assert_eq!(out.references, 3);
@@ -628,6 +899,168 @@ mod tests {
         let mut ids = Vec::new();
         visit_records(&p.nodes[1..], &mut |r, _| ids.push(r.header.form_id));
         assert!(ids.contains(&0x0100_0005));
+    }
+
+    /// The repository's record schema (our own description, no game data).
+    fn fnv_schema() -> Schema {
+        Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()
+    }
+
+    /// Synthetic masters for base records: Base.esm with a MISC (picked-up sound a SOUN of
+    /// its own), the SOUN and a WEAP; Other.esm with nothing anything refers to.
+    fn base_plugins() -> Vec<Plugin> {
+        let misc = rec(b"MISC", 0x0A00, &[sub(b"EDID", b"BaseCan\0"), sub(b"FULL", b"Can\0"), sub(b"MODL", b"clutter\\can.nif\0"), sub(b"YNAM", &0x0B00u32.to_le_bytes()), sub(b"DATA", &[3i32.to_le_bytes(), 0.5f32.to_le_bytes()].concat())]);
+        let soun = rec(b"SOUN", 0x0B00, &[sub(b"EDID", b"BaseClink\0")]);
+        let mut wdata = [10i32.to_le_bytes(), 100i32.to_le_bytes(), 2.0f32.to_le_bytes()].concat();
+        wdata.extend(5i16.to_le_bytes());
+        wdata.push(8);
+        let weap = rec(b"WEAP", 0x0C00, &[sub(b"EDID", b"BasePipe\0"), sub(b"FULL", b"Pipe\0"), sub(b"MODL", b"weapons\\pipe.nif\0"), sub(b"DATA", &wdata)]);
+        let master = [header(&[]), grp(*b"MISC", 0, &misc), grp(*b"SOUN", 0, &soun), grp(*b"WEAP", 0, &weap)].concat();
+        vec![Plugin::parse(&master, "Base.esm".into()).unwrap(), Plugin::parse(&header(&["Base.esm"]), "Other.esm".into()).unwrap()]
+    }
+
+    fn records(v: serde_json::Value) -> Vec<NewRecord> {
+        crate::base_records::parse_records_file(&serde_json::json!({"format": "fnv.records/1", "records": v})).unwrap().records
+    }
+
+    /// Every record of `p` with its subrecords decoded: (sig, FormID, flags, [(sub, value)]).
+    fn read_back(p: &Plugin, s: &Schema) -> Vec<(String, u32, u32, Vec<(String, serde_json::Value)>)> {
+        let mut out = Vec::new();
+        visit_records(&p.nodes[1..], &mut |r, stack| {
+            assert_eq!(stack.len(), 1, "a base record sits in its top group");
+            assert_eq!(stack[0].label, r.header.sig);
+            let subs = r.subrecords().unwrap().iter().map(|x| (x.sig_str(), decode_sub(&r.header.sig, x, &mut DecodeCtx { schema: s, on_formid: None }).value.unwrap_or_else(|| x.data.iter().map(|b| format!("{b:02x}")).collect::<String>().into()))).collect();
+            out.push((r.sig_str(), r.header.form_id, r.header.flags, subs));
+        });
+        out
+    }
+
+    #[test]
+    fn new_base_records_round_trip() {
+        let ps = base_plugins();
+        let lo = LoadOrder::new(&ps).unwrap();
+        let s = fnv_schema();
+        let input = serde_json::json!([
+            {"sig": "MISC", "flags": ["Quest Item"], "subrecords": [
+                {"sig": "EDID", "value": "RPWrench"}, {"sig": "FULL", "value": "Wrench"},
+                {"sig": "MODL", "value": "rp\\wrench.nif"}, {"sig": "YNAM", "value": "0x00000B00"},
+                {"sig": "DATA", "value": {"value": 12, "weight": 1.5}}]},
+            {"sig": "STAT", "subrecords": [
+                {"sig": "EDID", "value": "RPCrate"},
+                {"sig": "OBND", "value": {"min": {"x": -8, "y": -8, "z": 0}, "max": {"x": 8, "y": 8, "z": 16}}},
+                {"sig": "MODL", "value": "rp\\crate.nif"}]},
+            {"sig": "ACTI", "subrecords": [
+                {"sig": "EDID", "value": "RPTerminal"}, {"sig": "FULL", "value": "Terminal"},
+                {"sig": "MODL", "value": "rp\\terminal.nif"}, {"sig": "SNAM", "value": "0x00000B00"}]},
+            {"sig": "WEAP", "subrecords": [
+                {"sig": "EDID", "value": "RPPipe"}, {"sig": "FULL", "value": "Lead Pipe"},
+                {"sig": "MODL", "value": "rp\\pipe.nif"}, {"sig": "NAM0", "value": "@rpwrench"},
+                {"sig": "DATA", "value": {"value": 40, "health": 250, "weight": 3.0, "base_damage": 18, "clip_size": 0}},
+                {"sig": "ZZZZ", "hex": "0102"}]}
+        ]);
+        let np = NewPlugin { name: "FalloutRP.esp".into(), author: Some("RP".into()), records: records(input.clone()), ..Default::default() };
+        assert_eq!(new_record_load_ids(&lo, &np), [0x0200_0800, 0x0200_0801, 0x0200_0802, 0x0200_0803]);
+        let out = write_plugin(&lo, &s, &np, &[], &[]).unwrap();
+        // A raw subrecord's FormIDs are unknown, so every master stays (Other.esm too).
+        assert_eq!(out.masters, ["Base.esm", "Other.esm"]);
+        assert_eq!(out.record_ids, [0x0200_0800, 0x0200_0801, 0x0200_0802, 0x0200_0803]);
+        let p = Plugin::parse(&out.bytes, "FalloutRP.esp".into()).unwrap();
+        assert_eq!(p.header.next_object_id, 0x804);
+        // Four records and four top groups.
+        assert_eq!(p.header.num_records, 8);
+        let back = read_back(&p, &s);
+        // Top groups in the master's order (MISC, WEAP), then the types it does not have.
+        assert_eq!(back.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["MISC", "WEAP", "STAT", "ACTI"]);
+        let by_edid = |e: &str| back.iter().find(|r| r.3[0].1 == e).unwrap();
+        for (i, want) in input.as_array().unwrap().iter().enumerate() {
+            let subs = want["subrecords"].as_array().unwrap();
+            let got = by_edid(subs[0]["value"].as_str().unwrap());
+            assert_eq!(got.1, out.record_ids[i]);
+            assert_eq!(got.3.len(), subs.len());
+            for ((sig, v), w) in got.3.iter().zip(subs) {
+                assert_eq!(sig, w["sig"].as_str().unwrap());
+                match (sig.as_str(), &w["value"]) {
+                    // `@rpwrench` (any case) is the wrench's FormID in the file's numbering.
+                    ("NAM0", _) => assert_eq!(v, "0x02000800"),
+                    ("ZZZZ", _) => assert_eq!(v, "0102"),
+                    (_, w) => assert_eq!(v, w, "{sig}"),
+                }
+            }
+        }
+        assert_eq!(by_edid("RPWrench").2, 0x400, "Quest Item");
+        // Loaded after its masters, the new records are found at their load-order FormIDs.
+        let mut all = base_plugins();
+        all.push(p);
+        let lo2 = LoadOrder::new(&all).unwrap();
+        assert_eq!(lo2.winner(0x0200_0803).unwrap().1.sig_str(), "WEAP");
+    }
+
+    #[test]
+    fn overrides_and_templates_change_only_what_is_given() {
+        let ps = base_plugins();
+        let lo = LoadOrder::new(&ps).unwrap();
+        let s = fnv_schema();
+        let np = NewPlugin {
+            name: "FalloutRP.esp".into(),
+            records: records(serde_json::json!([
+                // The master's pipe hits harder and loses its model; the rest stays.
+                {"override": "0x00000C00", "subrecords": [{"sig": "DATA", "value": {"base_damage": 50}}, {"sig": "MODL", "remove": true}]},
+                // A new item made from the master's can, with its own name.
+                {"template": "0x00000A00", "subrecords": [{"sig": "EDID", "value": "RPCan"}, {"sig": "FULL", "value": "Old Can"}, {"sig": "ICON", "value": "rp\\can.dds"}]}
+            ])),
+            ..Default::default()
+        };
+        let out = write_plugin(&lo, &s, &np, &[], &[]).unwrap();
+        // Other.esm is dropped: the new plugin's own index is 1 in the file, 2 in the order.
+        assert_eq!(out.masters, ["Base.esm"]);
+        assert_eq!(out.record_ids, [0x0000_0C00, 0x0100_0800]);
+        assert_eq!(out.record_load_ids, [0x0000_0C00, 0x0200_0800]);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let p = Plugin::parse(&out.bytes, "FalloutRP.esp".into()).unwrap();
+        // No ONAM: base records are not in a cell's temporary group.
+        assert!(p.header.overridden_forms.is_empty());
+        let back = read_back(&p, &s);
+        let (sig, fid, _, weap) = &back.iter().find(|r| r.0 == "WEAP").unwrap();
+        assert_eq!((sig.as_str(), *fid), ("WEAP", 0x0C00));
+        assert_eq!(weap.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["EDID", "FULL", "DATA"]);
+        assert_eq!(weap[2].1, serde_json::json!({"value": 10, "health": 100, "weight": 2.0, "base_damage": 50, "clip_size": 8}));
+        let (_, fid, _, can) = &back.iter().find(|r| r.0 == "MISC").unwrap();
+        assert_eq!(*fid, 0x0100_0800);
+        let names: Vec<_> = can.iter().map(|x| (x.0.as_str(), x.1.clone())).collect();
+        assert_eq!(
+            names,
+            [
+                ("EDID", "RPCan".into()),
+                ("FULL", "Old Can".into()),
+                ("MODL", "clutter\\can.nif".into()),
+                ("YNAM", "0x00000B00".into()),
+                ("DATA", serde_json::json!({"value": 3, "weight": 0.5})),
+                ("ICON", "rp\\can.dds".into())
+            ]
+        );
+        // Loaded after its master, the override wins.
+        let mut all = base_plugins();
+        all.push(p);
+        let lo2 = LoadOrder::new(&all).unwrap();
+        assert_eq!(lo2.winner(0x0C00).unwrap().0.name, "FalloutRP.esp");
+    }
+
+    #[test]
+    fn refuses_base_records_it_cannot_write() {
+        let ps = base_plugins();
+        let lo = LoadOrder::new(&ps).unwrap();
+        let s = fnv_schema();
+        let err = |v: serde_json::Value| write_plugin(&lo, &s, &NewPlugin { name: "X.esp".into(), records: records(v), ..Default::default() }, &[], &[]).unwrap_err();
+        assert!(err(serde_json::json!([{"sig": "MISC", "subrecords": [{"sig": "YNAM", "value": "@Nobody"}]}])).contains("no record named"));
+        assert!(err(serde_json::json!([{"sig": "STAT", "override": "0x00000A00"}])).contains("is a MISC"));
+        assert!(err(serde_json::json!([{"sig": "REFR"}])).contains("not written as a base record"));
+        assert!(err(serde_json::json!([{"sig": "MISC", "flags": ["Shiny"]}])).contains("no header flag"));
+        assert!(err(serde_json::json!([{"sig": "MISC", "subrecords": [{"sig": "ICON", "remove": true}]}])).contains("nothing to remove"));
+        assert!(err(serde_json::json!([{"sig": "MISC", "subrecords": [{"sig": "QQQQ", "value": 1}]}])).contains("does not describe"));
+        assert!(err(serde_json::json!([{"sig": "MISC", "subrecords": [{"sig": "DATA", "value": {"value": 1}}]}])).contains("weight: missing"));
+        assert!(err(serde_json::json!([{"override": "0x00000A00"}, {"override": "0x00000A00"}])).contains("twice"));
+        assert!(err(serde_json::json!([{"sig": "MISC", "subrecords": [{"sig": "EDID", "value": "A"}]}, {"sig": "MISC", "subrecords": [{"sig": "EDID", "value": "a"}]}])).contains("Editor ID"));
+        assert!(err(serde_json::json!([{"override": "0x00009999"}])).contains("not in the load order"));
     }
 
     #[test]
