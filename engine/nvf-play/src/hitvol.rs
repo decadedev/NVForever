@@ -107,7 +107,7 @@ pub struct ActorBoundsCandidate;
 /// block (the players are not in each other's way) and are not among the living actors
 /// (no "enemies nearby" refusal, no combat music from a fellow player) [design]. Outside
 /// co-op nothing is drawn with them.
-pub const PLAYER_PUPPETS: std::ops::Range<u32> = 0xFE00_C000..0xFE00_C100;
+pub const PLAYER_PUPPETS: std::ops::Range<u32> = 0xFE00_C000..0xFE00_D000; // every two-byte player id a set holds (protocol 160)
 
 /// Whether `form_id` is one of the [`PLAYER_PUPPETS`].
 pub fn is_player_puppet(form_id: u32) -> bool {

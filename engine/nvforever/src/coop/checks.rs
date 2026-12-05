@@ -22,6 +22,7 @@
 //! one that lets an odd one by. They are bounds, not the game's own numbers [design].
 
 use nvf_coop::net::HitView;
+use nvf_coop::net::PlayerId;
 use nvf_coop::repl::Carry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -327,12 +328,12 @@ pub struct HostChecks {
     pub refused: BTreeMap<&'static str, u64>,
     /// When each reason was last logged (seconds).
     logged: HashMap<&'static str, f32>,
-    drops: HashMap<u8, VecDeque<u32>>,
-    forced: HashMap<u8, (f32, u32)>,
+    drops: HashMap<PlayerId, VecDeque<u32>>,
+    forced: HashMap<PlayerId, (f32, u32)>,
     /// Where each guest last put each object it carries, and when (seconds).
-    carried: HashMap<(u8, u32), (f32, [f32; 3])>,
+    carried: HashMap<(PlayerId, u32), (f32, [f32; 3])>,
     /// The guests refused since the link last heard of it (`Link::note_bad`).
-    pub bad: Vec<u8>,
+    pub bad: Vec<PlayerId>,
 }
 
 impl HostChecks {
@@ -354,7 +355,7 @@ impl HostChecks {
 
     /// Guest `id`'s drop `made` lies in the host's world now; the oldest of its drops
     /// to take away, once it has more than [`DROPS_KEPT`].
-    pub fn dropped(&mut self, id: u8, made: u32) -> Option<u32> {
+    pub fn dropped(&mut self, id: PlayerId, made: u32) -> Option<u32> {
         let d = self.drops.entry(id).or_default();
         d.push_back(made);
         (d.len() > DROPS_KEPT).then(|| d.pop_front()).flatten()
@@ -369,7 +370,7 @@ impl HostChecks {
 
     /// Whether guest `id`'s digest may have one more reference sent again at `now`
     /// (seconds): at most [`FORCED_PER_SECOND`] a second.
-    pub fn force(&mut self, id: u8, now: f32) -> bool {
+    pub fn force(&mut self, id: PlayerId, now: f32) -> bool {
         let (since, n) = self.forced.entry(id).or_insert((now, 0));
         if now - *since >= 1.0 {
             *since = now;
@@ -384,12 +385,12 @@ impl HostChecks {
 
     /// Where guest `id` last put `reference` while carrying it, if that was within
     /// [`CARRY_FRESH`] of `now` (seconds); an older one is not a step to measure from.
-    pub fn last_carry(&self, id: u8, reference: u32, now: f32) -> Option<[f32; 3]> {
+    pub fn last_carry(&self, id: PlayerId, reference: u32, now: f32) -> Option<[f32; 3]> {
         self.carried.get(&(id, reference)).filter(|(at, _)| now - at < CARRY_FRESH).map(|&(_, pos)| pos)
     }
 
     /// Guest `id` carried `reference` to `pos` at `now`; `done`: it put it down.
-    pub fn note_carry(&mut self, id: u8, reference: u32, pos: [f32; 3], done: bool, now: f32) {
+    pub fn note_carry(&mut self, id: PlayerId, reference: u32, pos: [f32; 3], done: bool, now: f32) {
         if done {
             self.carried.remove(&(id, reference));
         } else {
@@ -398,7 +399,7 @@ impl HostChecks {
     }
 
     /// A guest left: what was kept for it goes (its drops stay in the world).
-    pub fn forget(&mut self, id: u8) {
+    pub fn forget(&mut self, id: PlayerId) {
         self.drops.remove(&id);
         self.forced.remove(&id);
         self.carried.retain(|&(g, _), _| g != id);

@@ -230,7 +230,7 @@ pub enum LobbyRequest {
     /// Stop looking (or leave the host found).
     Cancel,
     /// The host removes guest `id`; with `ban`, keeps it out while the lobby lasts.
-    Kick { id: u8, ban: bool },
+    Kick { id: u16, ban: bool },
     /// The host's answer to player `peer` asking to join (its number in the service's lobby).
     Admit { peer: u32, yes: bool },
     /// A guest turns its quest progression sync on or off (docs/design/coop-quest-sync.md §1).
@@ -294,7 +294,7 @@ pub struct LobbyState {
     /// This game is a guest in another player's lobby.
     pub guest: bool,
     /// The host's guests, by id, as the list names them (for Kick and Ban).
-    pub guests: Vec<(u8, String)>,
+    pub guests: Vec<(u16, String)>,
     /// The host's: players asking to join (their number, name).
     pub asks: Vec<(u32, String)>,
     /// The host's lobby is listed in the browser, and has a password.
@@ -487,8 +487,8 @@ enum Act {
     Coop,
     /// Split screen: Add Player 2, or End Split Screen while it is on (`crate::split_screen`).
     Split,
-    Kick(u8),
-    Ban(u8),
+    Kick(u16),
+    Ban(u16),
     LetIn(u32),
     TurnAway(u32),
     /// A guest's Quest Sync toggle.

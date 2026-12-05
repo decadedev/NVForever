@@ -128,8 +128,8 @@ fn sync(
                 let me = coop.rp_view().id;
                 for n in v.get("names").and_then(|n| n.as_array()).into_iter().flatten() {
                     let (Some(id), Some(name)) = (n.get("id").and_then(|i| i.as_u64()), n.get("name").and_then(|s| s.as_str())) else { continue };
-                    if Some(id as u8) != me {
-                        coop.rp_rename(id as u8, name);
+                    if Some(id as u16) != me {
+                        coop.rp_rename(id as u16, name);
                     }
                 }
             }

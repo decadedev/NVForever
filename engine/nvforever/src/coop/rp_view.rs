@@ -3,11 +3,12 @@
 //! with the newest state it drew them from. Nothing here changes the session.
 
 use super::Coop;
+use nvf_coop::net::PlayerId;
 use nvf_coop::net::{Place, PlayerState};
 
 /// Another player as this game knows it.
 pub(crate) struct PeerView {
-    pub id: u8,
+    pub id: PlayerId,
     pub name: String,
     pub lost: bool,
     pub drawn: bool,
@@ -17,12 +18,12 @@ pub(crate) struct PeerView {
 pub(crate) struct LinkView {
     pub joined: bool,
     pub host: bool,
-    pub id: Option<u8>,
+    pub id: Option<PlayerId>,
     pub peers: Vec<PeerView>,
 }
 
 /// FALLOUT RP items heard from the server, oldest first, for `crate::rp` to take.
-static INBOX: std::sync::Mutex<Vec<(u8, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+static INBOX: std::sync::Mutex<Vec<(PlayerId, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 /// The most items kept unread (a game behind a long load): the oldest go first.
 const INBOX_MAX: usize = 512;
 
@@ -35,7 +36,7 @@ pub(crate) fn dedicated() -> bool {
     DEDICATED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn inbox_push(id: u8, item: Vec<u8>) {
+pub(crate) fn inbox_push(id: PlayerId, item: Vec<u8>) {
     if item.first() == Some(&nvf_coop::rp::kind::SERVER) {
         DEDICATED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -46,7 +47,7 @@ pub(crate) fn inbox_push(id: u8, item: Vec<u8>) {
     q.push((id, item));
 }
 
-pub(crate) fn inbox_take() -> Vec<(u8, Vec<u8>)> {
+pub(crate) fn inbox_take() -> Vec<(PlayerId, Vec<u8>)> {
     std::mem::take(&mut *INBOX.lock().unwrap_or_else(|e| e.into_inner()))
 }
 

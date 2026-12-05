@@ -76,7 +76,7 @@ pub struct PlayerFlashlight;
 /// Marks another co-op player's flashlight (`coop.rs`), by their player id, and the look it
 /// was made with: a change makes it again.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
-pub struct PeerFlashlight(pub u8, pub LightLook);
+pub struct PeerFlashlight(pub u16, pub LightLook);
 
 /// The light a flashlight entity was made with: a change makes it again.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
@@ -553,7 +553,7 @@ fn sync(mut commands: Commands, mut flashlight: ResMut<Flashlight>, mut runtime:
 /// (true), not the own flashlight's mark ([`made`]): the first-person shapes' shader dims only
 /// this player's own light on their arms and weapon (`nvf_is_flashlight`), so another player's
 /// beam lights them at full strength [design].
-pub(crate) fn peer_light(commands: &mut Commands, id: u8, look: LightLook, place: Transform) -> Entity {
+pub(crate) fn peer_light(commands: &mut Commands, id: u16, look: LightLook, place: Transform) -> Entity {
     let beam = FlashlightLook::from_wire(&look).beam([0; 3]);
     info!(
         "co-op: player {}'s flashlight light: {}, shadows {}, colour {:?}, range {:.0}, brightness {:.2}, cone {:.1}/{:.1} degrees",

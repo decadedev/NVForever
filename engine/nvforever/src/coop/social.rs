@@ -15,6 +15,7 @@
 //! Log lines: `co-op actions: …` (a refused send, the first of each game heard).
 
 use super::{label, Coop};
+use nvf_coop::net::PlayerId;
 use bevy::prelude::*;
 use nvf_coop::action::{self, Action, Actions, GameRule, ANYONE};
 use nvf_coop::guard::{Ctx, Rate, Reason, Rule, Subject, Verdict};
@@ -43,8 +44,8 @@ pub(super) struct Open(Arc<Mutex<OpenInner>>);
 
 #[derive(Default)]
 struct OpenInner {
-    sessions: VecDeque<(u16, u8, u8)>,
-    invited_at: BTreeMap<u8, Instant>,
+    sessions: VecDeque<(u16, PlayerId, PlayerId)>,
+    invited_at: BTreeMap<PlayerId, Instant>,
 }
 
 /// How many duels and trades the host remembers for each inviter [design: a duel and a
@@ -59,7 +60,7 @@ impl Open {
     }
 
     /// `by` invited `to` to the session `nonce`.
-    pub(super) fn invited(&self, nonce: u16, by: u8, to: u8) {
+    pub(super) fn invited(&self, nonce: u16, by: PlayerId, to: PlayerId) {
         let mut o = self.lock();
         o.sessions.retain(|e| !(e.0 == nonce && e.1 == by));
         o.sessions.push_back((nonce, by, to));
@@ -73,17 +74,17 @@ impl Open {
     }
 
     /// `a` and `b` are the two players of the session `nonce`.
-    fn between(&self, nonce: u16, a: u8, b: u8) -> bool {
+    fn between(&self, nonce: u16, a: PlayerId, b: PlayerId) -> bool {
         self.lock().sessions.iter().any(|&(n, x, y)| n == nonce && ((x, y) == (a, b) || (x, y) == (b, a)))
     }
 
     /// `a` is one of the session's players.
-    fn with(&self, nonce: u16, a: u8) -> bool {
+    fn with(&self, nonce: u16, a: PlayerId) -> bool {
         self.lock().sessions.iter().any(|&(n, x, y)| n == nonce && (x == a || y == a))
     }
 
     /// `by` may invite now (and is counted as having invited): at most one a [`INVITE_GAP`].
-    fn may_invite(&self, by: u8, now: Instant) -> bool {
+    fn may_invite(&self, by: PlayerId, now: Instant) -> bool {
         let mut o = self.lock();
         if o.invited_at.get(&by).is_some_and(|&t| now.saturating_duration_since(t) < INVITE_GAP) {
             return false;
@@ -108,12 +109,12 @@ struct Social(Open);
 const THROW_MAX: i32 = 1000;
 
 impl GameRule for Social {
-    fn check(&self, ctx: &Ctx, from: u8, table: u32, blob: &[u8]) -> Verdict {
+    fn check(&self, ctx: &Ctx, from: PlayerId, table: u32, blob: &[u8]) -> Verdict {
         let Some(m) = Msg::decode(blob) else { return Verdict::Drop(Reason::Rule("social: unreadable")) };
         if !a_player(table) || table == u32::from(from) {
             return Verdict::Drop(Reason::Rule("social: for no other player"));
         }
-        let to = table as u8;
+        let to = table as PlayerId;
         let nonce = m.nonce();
         let known = match m {
             Msg::Invite { .. } => {
@@ -142,7 +143,7 @@ impl GameRule for Social {
             Msg::TradePrice { item, each, .. } => each <= PRICE_MAX && item_ok(item),
             Msg::TradeBuy { item, count, each, .. } | Msg::TradeSold { item, count, each, .. } | Msg::TradeRefused { item, count, each, .. } => priced(item, count, each),
             Msg::DuelFreeze { delay_ms, .. } => (DELAY_MS.0..=DELAY_MS.1).contains(&delay_ms),
-            Msg::DuelOver { winner, .. } => winner == from || winner == to || winner == u8::MAX, // 255: nobody
+            Msg::DuelOver { winner, .. } => winner == from || winner == to || winner == nvf_play::coop_social::wire::NOBODY,
             Msg::Thrown { velocity, .. } => velocity.iter().all(|v| v.abs() <= THROW_MAX),
             // The rest carry nothing to bound: a session's own words.
             Msg::Invite { .. } | Msg::Answer { .. } | Msg::Quit { .. } | Msg::DuelReady { .. } | Msg::DuelHit { .. } | Msg::TradeBrowse { .. } => true,
@@ -181,7 +182,7 @@ struct Ping;
 const PING_REACH: f32 = 30_000.0;
 
 impl GameRule for Ping {
-    fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+    fn check(&self, ctx: &Ctx, _: PlayerId, table: u32, blob: &[u8]) -> Verdict {
         let Some(p) = PingMsg::decode(blob) else { return Verdict::Drop(Reason::Rule("ping: unreadable")) };
         if table != game::EVERYONE {
             return Verdict::Drop(Reason::Rule("ping: not for everyone"));
@@ -209,7 +210,7 @@ impl GameRule for Ping {
 struct Talk;
 
 impl GameRule for Talk {
-    fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+    fn check(&self, ctx: &Ctx, _: PlayerId, table: u32, blob: &[u8]) -> Verdict {
         let mut r = R(blob);
         let (0, Some(actor), true) = (table, r.u32(), r.done()) else { return Verdict::Drop(Reason::Rule("talk: not one reference")) };
         if actor == 0 {
@@ -268,7 +269,7 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         // The host's own invitations open a duel or trade its checks know of.
         if host && g == game::SOCIAL {
             if let Some(Msg::Invite { nonce, .. }) = Msg::decode(&blob) {
-                coop.social_open.invited(nonce, from, table as u8);
+                coop.social_open.invited(nonce, from, table as PlayerId);
             }
         }
         let Some(item) = (Action { game: g, from, table, blob }).encode() else {
@@ -309,7 +310,7 @@ mod tests {
     use nvf_coop::net::{EmoteState, Place, PlayerState};
     use nvf_play::coop_social::wire::Kind;
 
-    fn check(acts: &Actions, from: u8, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
+    fn check(acts: &Actions, from: PlayerId, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
         let item = Action { game: g, from: ANYONE, table, blob }.encode().unwrap();
         acts.check(&Ctx { from_id: Some(from), kind: Actions::kind(), now, last: None, forms: None }, &Subject::Item(&item))
     }
@@ -383,7 +384,7 @@ mod tests {
         }
     }
 
-    fn check_forms(acts: &Actions, from: u8, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
+    fn check_forms(acts: &Actions, from: PlayerId, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
         let item = Action { game: g, from: ANYONE, table, blob }.encode().unwrap();
         let last = nvf_coop::guard::LastState { place: Place::Exterior(0xDA726), feet: [0.0; 3], weapon: 0, weapon_before: None, at: now };
         acts.check(&Ctx { from_id: Some(from), kind: Actions::kind(), now, last: Some(last), forms: Some(&Forms) }, &Subject::Item(&item))

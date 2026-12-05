@@ -36,6 +36,7 @@
 //! [`LOG_EVERY`] while any goes on.
 
 use super::*;
+use nvf_coop::net::PlayerId;
 use crate::npc_combat::{engage, gun_reach};
 use fnv_nav::Space;
 use nvf_play::combat::{Combat, CombatStats, RelayedHit};
@@ -68,7 +69,7 @@ pub(super) struct FarFighter {
     gun: bool,
     /// When it may attack next (host seconds).
     next: f32,
-    pub target_player: u8,
+    pub target_player: PlayerId,
     /// How far it was from its target at the last step (for the log).
     distance: f32,
     /// Whether the land in the way was logged for this fight.
@@ -151,7 +152,7 @@ pub(super) fn far_fights(
         coop.far.rng = 0x9E37_79B9_7F4A_7C15;
     }
     // The guests' actors here, where they are.
-    let guests: Vec<(u8, FormId, Space, [f32; 3])> = coop
+    let guests: Vec<(PlayerId, FormId, Space, [f32; 3])> = coop
         .peers
         .iter()
         // One that is down is no one's target until it is up again.

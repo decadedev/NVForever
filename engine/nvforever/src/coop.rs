@@ -140,6 +140,7 @@
 //! guest's message the host refused).
 
 use crate::actors::ActorWorld;
+use nvf_coop::net::PlayerId;
 use crate::attack_anims::{Move, PlayAttack, Power, SwingPick};
 use crate::locomotion::{Dying, Locomotion};
 use crate::nav::{show_actor, Who};
@@ -280,7 +281,7 @@ pub(crate) struct Coop {
     /// ([`Coop::host_local`]).
     local: Option<(u16, u64)>,
     name: String,
-    peers: BTreeMap<u8, Peer>,
+    peers: BTreeMap<PlayerId, Peer>,
     /// The host's newest state (guests only).
     host: Option<PlayerState>,
     host_lost: bool,
@@ -332,7 +333,7 @@ pub(crate) struct Coop {
     /// The host's checks on shared progress are on its link ([`host_progress_rules`]).
     rules_set: bool,
     /// When each player's state was last logged.
-    state_logged: BTreeMap<u8, f32>,
+    state_logged: BTreeMap<PlayerId, f32>,
     /// The host's Hellos turned away for the secret, as of the last look, and when.
     hello_drops: (u64, f32),
     /// A guest's: the host's NPCs as heard, by reference.
@@ -363,7 +364,7 @@ pub(crate) struct Coop {
     /// dropped by the host.
     pub(crate) friendly_fire: bool,
     /// The downed player this one was last told it can revive.
-    revive_offer: Option<u8>,
+    revive_offer: Option<PlayerId>,
     /// Revived by this player (name), shown on the black until it lifts.
     revived_by: Option<String>,
     /// References whose every body in the world is taken away on the next frame ([`draw`]:
@@ -374,7 +375,7 @@ pub(crate) struct Coop {
     /// FALLOUT RP: the names (co-op, character, roleplay) of players who went out of this
     /// player's view on a busy server ([`Event::Away`]): their puppets are gone but they
     /// are still in the game, and the names come back with them.
-    away: HashMap<u8, (String, Option<String>, Option<String>)>,
+    away: HashMap<PlayerId, (String, Option<String>, Option<String>)>,
     swept_at: f32,
     /// A guest's: its own actors near the host that the host's world does not have, since
     /// when each has not been heard of, and those it disabled ([`not_in_hosts_world`]).
@@ -395,7 +396,7 @@ pub(crate) struct Coop {
     /// changed here, as they were; a host's: when its list was last made.
     doors_seen: HashMap<u32, bool>,
     door_used: HashMap<u32, f32>,
-    doors_in: Vec<(u8, u32, bool)>,
+    doors_in: Vec<(PlayerId, u32, bool)>,
     doors_heard: HostPresence,
     doors_was: HashMap<FormId, bool>,
     doors_made: Option<f32>,
@@ -433,7 +434,7 @@ pub(crate) struct Coop {
     /// refused, counted, and the guests' drops and forced resends it keeps count of.
     checks: checks::HostChecks,
     /// The players' actions heard on the reliable stream, by sender (`social`).
-    actions_in: Vec<(u8, Vec<u8>)>,
+    actions_in: Vec<(PlayerId, Vec<u8>)>,
     /// The duels and trades the host's checks know of (`social::Open`).
     social_open: social::Open,
     /// Shared progress's state on this side (`progress`).
@@ -824,7 +825,7 @@ impl NpcTrack {
 impl Coop {
     /// FALLOUT RP: the server names player `id` by its character's roleplay name (empty:
     /// back to the game's names). Its stand-in and every label follow `name`.
-    pub fn rp_rename(&mut self, id: u8, name: &str) {
+    pub fn rp_rename(&mut self, id: PlayerId, name: &str) {
         let p = self.peers.entry(id).or_default();
         if name.is_empty() {
             p.rp_name = None;
@@ -1289,11 +1290,15 @@ fn lobby(
         // Who shares quest progress and the questlines each sits out
         // (docs/design/coop-quest-sync.md §5): a guest knows its own, the host every guest's.
         let own_sat_out = script.as_deref().and_then(|s| s.rt.as_ref()).map_or(0, |rt| rt.game.player.quest_sync.mask());
-        let sharing = |id: Option<u8>| -> String {
+        let sharing = |id: Option<PlayerId>| -> String {
             let Some(p) = progress.as_deref() else { return String::new() };
             let (on, sat_out) = match id {
                 None => (p.joint_on, own_sat_out),
-                Some(id) => (p.joint_peers.get(&id).map(|(_, on)| *on), p.joint_sat_out.get(&id).copied().unwrap_or(0)),
+                Some(id) => {
+                    // Quest sharing is a co-op lobby's: its players' ids fit in a byte.
+                    let k = u8::try_from(id).ok();
+                    (k.and_then(|k| p.joint_peers.get(&k)).map(|(_, on)| *on), k.and_then(|k| p.joint_sat_out.get(&k)).copied().unwrap_or(0))
+                }
             };
             sharing_label(on, sat_out)
         };
@@ -1417,7 +1422,7 @@ fn sharing_label(on: Option<bool>, sat_out: u64) -> String {
     }
 }
 
-fn label(id: u8, name: &str) -> String {
+fn label(id: PlayerId, name: &str) -> String {
     match (id, name.is_empty()) {
         (0, true) => tr("The host").into(),
         (_, true) => trf("Player {n}", &[("n", &(id + 1))]),
@@ -1484,12 +1489,12 @@ struct Peer {
 impl Peer {
     /// The reference its puppet is drawn with: its actor's on the host, else
     /// [`PUPPET_REF`] + its id.
-    fn reference(&self, id: u8) -> u32 {
+    fn reference(&self, id: PlayerId) -> u32 {
         self.actor.map_or(PUPPET_REF + id as u32, |r| r.0)
     }
 
     /// The references its bodies can have: its puppet's, and its actor's on the host.
-    fn references(&self, id: u8) -> impl Iterator<Item = u32> {
+    fn references(&self, id: PlayerId) -> impl Iterator<Item = u32> {
         std::iter::once(PUPPET_REF + id as u32).chain(self.actor.map(|r| r.0))
     }
 
@@ -1834,7 +1839,7 @@ fn clamp_limb(mut h: RelayedHit, cap: f64) -> RelayedHit {
 }
 
 /// Guest `id` as the host's checks take it: where its newest state put it.
-fn guest_at(coop: &Coop, id: u8) -> Option<checks::Guest> {
+fn guest_at(coop: &Coop, id: PlayerId) -> Option<checks::Guest> {
     let s = coop.peers.get(&id)?.newest()?;
     Some(checks::Guest { space: space_of(s.place), feet: s.feet })
 }
@@ -1849,13 +1854,13 @@ fn space_of(place: Place) -> u32 {
 
 /// A guest's message the host's checks refused (module notes of [`checks`]): counted,
 /// and logged at most once a second per reason.
-fn refused(coop: &mut Coop, id: u8, why: &'static str, now: f32) {
+fn refused(coop: &mut Coop, id: PlayerId, why: &'static str, now: f32) {
     refused_by(&mut coop.checks, id, why, now);
 }
 
 /// [`refused`] with only the checks' record at hand (`replication`). The guest is marked
 /// on the link for it at the frame's end ([`note_bad`]).
-fn refused_by(checks: &mut checks::HostChecks, id: u8, why: &'static str, now: f32) {
+fn refused_by(checks: &mut checks::HostChecks, id: PlayerId, why: &'static str, now: f32) {
     checks.bad.push(id);
     if checks.refuse(why, now) {
         warn!("co-op check: player {}'s message dropped: {why} ({} refused in all)", id + 1, checks.total());
@@ -2107,7 +2112,7 @@ fn take_events(
                 // and its hits on them name the puppet: here it is the player itself,
                 // the host's player or that guest's actor.
                 if is_puppet(h.target.0) {
-                    let whose = (h.target.0 - PUPPET_REF) as u8;
+                    let whose = (h.target.0 - PUPPET_REF) as PlayerId;
                     match if whose == 0 { Some(FormId::PLAYER_REF) } else { coop.peers.get(&whose).and_then(|p| p.actor) } {
                         Some(t) if whose != id => h.target = t,
                         _ => {
@@ -2551,7 +2556,7 @@ fn stand_ins(
     }
     // The guests' stand-ins, for the progress side (`nvf_play::coop_downed`).
     if let Some(pa) = peer_actors.as_deref_mut() {
-        let want: BTreeMap<u8, FormId> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?))).collect() } else { BTreeMap::new() };
+        let want: BTreeMap<PlayerId, FormId> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?))).collect() } else { BTreeMap::new() };
         if pa.0 != want {
             pa.0 = want;
         }
@@ -2578,7 +2583,7 @@ fn stand_ins(
         if let Ok(c) = sim.world.calendar() {
             link.set_clock(net::ClockView { year: c.year, month: c.month, day: c.day, hour: c.hour, days_passed: c.days_passed });
         }
-        let players: HashMap<FormId, u8> = coop.peers.iter().filter_map(|(&id, p)| Some((p.actor?, id))).collect();
+        let players: HashMap<FormId, PlayerId> = coop.peers.iter().filter_map(|(&id, p)| Some((p.actor?, id))).collect();
         let said: Vec<fnv_game::game::Speech> = rt.game.speech.iter().cloned().chain(conversation_line(&rt.game)).collect();
         link.set_lines(lines_out(&said, |r| players.get(&r).copied()));
         // The host's world's presence, made again when it changed (or now and then: a
@@ -3841,7 +3846,7 @@ fn conversation_line(g: &fnv_game::Game) -> Option<fnv_game::game::Speech> {
 /// The host's lines as they go to the guests: its player as [`net::LineView::HOST`], a
 /// guest's actor (`player`) as that guest; a line by an actor the host's scripts made
 /// (a reference no other game has) is not sent, nor a listener of that kind.
-fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Option<u8>) -> Vec<net::LineView> {
+fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Option<PlayerId>) -> Vec<net::LineView> {
     let map = |r: FormId| match (r, player(r)) {
         (FormId::PLAYER_REF, _) => Some(net::LineView::HOST),
         (_, Some(id)) => Some(net::LineView::guest(id)),
@@ -3872,7 +3877,7 @@ fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Optio
 /// The host's lines as a guest says them, `ago` seconds after they came: each with the
 /// time it has left (those over are gone), this player (`me`) for its own id, the
 /// others' puppets for theirs.
-fn lines_in(lines: &[net::LineView], ago: f32, me: Option<u8>) -> Vec<fnv_game::game::Speech> {
+fn lines_in(lines: &[net::LineView], ago: f32, me: Option<PlayerId>) -> Vec<fnv_game::game::Speech> {
     use net::LineView as L;
     let map = |r: u32| if me.is_some_and(|m| r == L::guest(m)) { FormId::PLAYER_REF } else { FormId(r) };
     lines
@@ -3938,7 +3943,7 @@ fn peer_lights(
     coop: Res<Coop>,
     loc: Option<Res<Location>>,
     mut lights: Query<(&mut Transform, &crate::flashlight::PeerFlashlight)>,
-    mut lit: Local<HashMap<u8, Entity>>,
+    mut lit: Local<HashMap<PlayerId, Entity>>,
     mut puppets: ResMut<LitPuppets>,
 ) {
     let here = loc.as_deref().map(place_of);
@@ -3985,7 +3990,7 @@ fn peer_lights(
 
 /// The other players swimming in their own games: their bodies here swim too
 /// (`swimming.rs`).
-fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut was: Local<HashMap<u8, bool>>) {
+fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut was: Local<HashMap<PlayerId, bool>>) {
     let mut now = std::collections::HashSet::new();
     for (&id, p) in coop.peers.iter() {
         let swims = !p.lost && p.samples.back().is_some_and(|(_, s)| s.more & nvf_coop::net::more_flag::SWIMMING != 0);
@@ -4248,7 +4253,7 @@ fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
 
 /// Whether `reference` is one of the other players' puppets (never one of the world's).
 fn is_puppet(reference: u32) -> bool {
-    reference & 0xFFFF_FF00 == PUPPET_REF
+    nvf_play::hitvol::PLAYER_PUPPETS.contains(&reference)
 }
 
 /// Unlock what another player unlocked: a terminal is hacked, a door or container's lock
@@ -4352,7 +4357,7 @@ fn hello_secret_drops(stats: &nvf_coop::guard::Stats) -> u64 {
 }
 
 /// A player's state as the log shows it: where, the feet rounded, the heading in degrees.
-fn state_line(id: u8, s: &PlayerState) -> String {
+fn state_line(id: PlayerId, s: &PlayerState) -> String {
     let place = match s.place {
         Place::Interior(c) => format!("interior {c:08X}"),
         Place::Exterior(w) => format!("worldspace {w:08X}"),

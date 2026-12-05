@@ -17,6 +17,7 @@
 //! one who uses them; a script moving the host's player takes everyone (`leash`).
 
 use super::*;
+use nvf_coop::net::PlayerId;
 use fnv_nav::Space;
 use std::collections::BTreeSet;
 
@@ -30,7 +31,7 @@ const LOG_EVERY: f32 = 10.0;
 #[derive(Default)]
 pub(super) struct Areas {
     /// Each guest away from the host: its place and centre cell (exterior grid).
-    last: Vec<(u8, Place, (i32, i32))>,
+    last: Vec<(PlayerId, Place, (i32, i32))>,
     last_log: f32,
     frames: u32,
     frame_secs: f32,

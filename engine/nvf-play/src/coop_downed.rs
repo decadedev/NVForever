@@ -88,7 +88,7 @@ pub struct DownedPlayers {
 /// Each other player's stand-in actor on the host, by its lobby id, kept by
 /// `nvforever`'s `coop.rs` (empty outside co-op and on a guest).
 #[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
-pub struct CoopPeerActors(pub std::collections::BTreeMap<u8, fnv_sim::FormId>);
+pub struct CoopPeerActors(pub std::collections::BTreeMap<u16, fnv_sim::FormId>);
 
 
 pub struct CoopDownedPlugin;

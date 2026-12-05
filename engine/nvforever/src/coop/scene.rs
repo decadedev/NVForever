@@ -70,6 +70,7 @@
 //! `co-op: slideshow: over; the view is this player's again`.
 
 use super::{place_of, Coop};
+use nvf_coop::net::PlayerId;
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use nvf_coop::net::{self, Place, SceneView};
@@ -213,7 +214,7 @@ fn in_body(a: [f32; 3], b: [f32; 3]) -> bool {
 /// to one side reached 216 units, through the walls of a tight interior (Doc Mitchell's
 /// house, the Lucky 38 elevator) [design]. Slots 1-2 are right and left, as before;
 /// 3-4 behind those, 5 straight behind.
-pub(crate) fn beside_slot(feet: [f32; 3], yaw: f32, slot: u8) -> [f32; 3] {
+pub(crate) fn beside_slot(feet: [f32; 3], yaw: f32, slot: PlayerId) -> [f32; 3] {
     let (side, back) = match slot.max(1) {
         1 => (1.0, 0.0),
         2 => (-1.0, 0.0),
@@ -768,7 +769,7 @@ mod tests {
     fn each_guest_has_its_own_place_beside_the_host() {
         // Six players: the host and five guests (`MAX_GUESTS`), as the lobby screen says.
         assert_eq!(nvf_play::lobby::LOBBY_PLAYERS, nvf_coop::net::MAX_GUESTS + 1);
-        let spots: Vec<[f32; 3]> = (1..=nvf_coop::net::MAX_GUESTS as u8).map(|k| beside_slot([0.0, 0.0, 0.0], 0.0, k)).collect();
+        let spots: Vec<[f32; 3]> = (1..=nvf_coop::net::MAX_GUESTS as u16).map(|k| beside_slot([0.0, 0.0, 0.0], 0.0, k)).collect();
         assert_eq!(spots.len(), 5);
         assert!((spots[0][0] - BESIDE).abs() < 1e-3);
         assert!((spots[1][0] + BESIDE).abs() < 1e-3);

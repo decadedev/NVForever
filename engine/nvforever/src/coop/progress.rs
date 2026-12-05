@@ -25,6 +25,7 @@
 //! `co-op: player <n> saved: the host's autosave comes forward`.
 
 use super::*;
+use nvf_coop::net::PlayerId;
 use fnv_game::coop::HostQuest;
 use nvf_coop::progress::{self as wire, HostChecks, HostViews, Item, LevelView, Progress, QuestView, SaveForward};
 use nvf_play::coop_progress::{CoopProgress, Role, Shared as Out};
@@ -34,7 +35,7 @@ use nvf_play::script_events::{Objective, QuestNotice};
 #[derive(Default)]
 pub(super) struct Shared {
     /// Items heard (sender, item), not yet taken.
-    pub(super) heard: Vec<(u8, Vec<u8>)>,
+    pub(super) heard: Vec<(PlayerId, Vec<u8>)>,
     /// The host's checks on what guests send (module notes).
     pub(super) checks: HostChecks,
     /// The host's quest, level and story, for the guests.
@@ -185,12 +186,19 @@ fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::Instant) {
             Item::Progress(Progress::Save { stamp, .. }) if is_host => {
                 if coop.progress.forward.take(now) {
                     info!("co-op: player {} saved: the host's autosave comes forward", id + 1);
-                    p.inbox.push((id, Out::Save { stamp, kind: fnv_save::SaveKind::Auto }));
+                    if let Ok(k) = u8::try_from(id) {
+                        p.inbox.push((k, Out::Save { stamp, kind: fnv_save::SaveKind::Auto }));
+                    }
                 } else {
                     info!("co-op: player {} saved: the host autosaved a moment ago", id + 1);
                 }
             }
-            Item::Progress(what) => p.inbox.push((id, shared_of(what))),
+            Item::Progress(what) => {
+                // Shared progress is a co-op lobby's: its players' ids fit in a byte.
+                if let Ok(k) = u8::try_from(id) {
+                    p.inbox.push((k, shared_of(what)));
+                }
+            }
             Item::Quest(q) if !is_host => {
                 // Told from the quest last told, even when messages for a later one wait.
                 let told = coop.progress.quest_untold.take().unwrap_or_else(|| coop.progress.host_quest.clone());
@@ -223,7 +231,7 @@ fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
         if let Some((to, quest, stage)) = offers(&what).filter(|_| is_host) {
             coop.progress.checks.offered(to, quest, stage);
         }
-        let to = if is_host { addressee(&what) } else { None };
+        let to = if is_host { addressee(&what).map(PlayerId::from) } else { None };
         if !link.send_reliable(to, what.encode()) {
             warn!("co-op: a progress item was not sent: the stream to {} is full", to.map_or("the others".to_string(), |t| format!("player {}", t + 1)));
         }
@@ -232,11 +240,12 @@ fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
 
 /// The host's players' stand-in actors by player id (none on a guest or alone, nor for a
 /// player with no actor yet).
-fn stand_ins(host: bool, peers: impl Iterator<Item = (u8, Option<FormId>)>) -> std::collections::BTreeMap<u8, FormId> {
+fn stand_ins(host: bool, peers: impl Iterator<Item = (PlayerId, Option<FormId>)>) -> std::collections::BTreeMap<u8, FormId> {
     if !host {
         return Default::default();
     }
-    peers.filter_map(|(id, a)| Some((id, a?))).collect()
+    // Shared progress is a co-op lobby's (host and five guests, ids in a byte).
+    peers.filter_map(|(id, a)| Some((u8::try_from(id).ok()?, a?))).collect()
 }
 
 /// Each frame: the mailbox between the link and `nvf_play::coop_progress` (module notes).
@@ -256,17 +265,17 @@ pub(super) fn progress(
         Some(_) => Role::Guest,
     };
     p.role = role;
-    p.my_id = coop.link.as_ref().and_then(Link::id);
+    p.my_id = coop.link.as_ref().and_then(Link::id).and_then(|id| u8::try_from(id).ok());
     // Who is here, who is heard from now, and their names (the host's catch-up for a
     // player that drops and comes back, `nvf_play::coop_progress::Returns`).
-    p.present = coop.peers.keys().copied().collect();
-    p.connected = coop.peers.iter().filter(|(_, q)| !q.lost).map(|(id, _)| *id).collect();
+    p.present = coop.peers.keys().filter_map(|&id| u8::try_from(id).ok()).collect();
+    p.connected = coop.peers.iter().filter(|(_, q)| !q.lost).filter_map(|(&id, _)| u8::try_from(id).ok()).collect();
     // The host: each player's stand-in actor in this world, which the kill, hit and stage
     // credits are addressed by. Without it every guest credit is dropped (no kill XP for a
     // guest) and no stage offer reaches a guest.
     p.peer_actors = stand_ins(role == Role::Host, coop.peers.iter().map(|(&id, q)| (id, q.actor)));
     // Kept after a player leaves: its drop is told by its name, not "Player 2".
-    let names: Vec<(u8, String)> = coop.peers.iter().map(|(id, q)| (*id, label(*id, &q.name))).collect();
+    let names: Vec<(u8, String)> = coop.peers.iter().filter_map(|(&id, q)| Some((u8::try_from(id).ok()?, label(id, &q.name)))).collect();
     p.peer_names.extend(names);
     let now = std::time::Instant::now();
     take_heard(coop, p, now);
@@ -338,7 +347,7 @@ mod tests {
 
     #[test]
     fn the_host_addresses_credits_by_each_players_stand_in() {
-        let peers = || [(0u8, Some(FormId(0x301))), (1, None), (2, Some(FormId(0x302)))].into_iter();
+        let peers = || [(0u16, Some(FormId(0x301))), (1, None), (2, Some(FormId(0x302)))].into_iter();
         let m = stand_ins(true, peers());
         assert_eq!(m.get(&0), Some(&FormId(0x301)));
         assert_eq!(m.get(&1), None);

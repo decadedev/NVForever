@@ -51,6 +51,7 @@
 //! Solo: every system returns at once without a lobby (R1).
 
 use super::*;
+use nvf_coop::net::PlayerId;
 use nvf_coop::repl::{self, comp, ActorPose, Blast, Change, Digest, Effect, Loose, PoseBone, Shadow, Value};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -127,7 +128,7 @@ pub(super) struct Repl {
     /// The host's: guests whose stream started again, to be told the animation group
     /// each reference was last asked to play (a rocket bay a script opened before they
     /// joined stays open for them).
-    anims_for: Vec<u8>,
+    anims_for: Vec<PlayerId>,
     /// The host's: where its player stood at the end of the last frame, so a script's move
     /// takes along only the guests that were within sight of it ([`fnv_game::coop::STORY_NEAR`]).
     host_was: Option<(Place, [f32; 3])>,
@@ -140,14 +141,14 @@ pub(super) struct Repl {
     dismembered: Vec<Effect>,
     /// The host's: explosions to send on, with the guest each came from (None: this
     /// game's own) so it is not sent back; a guest's: none ([`blasts_out`] sends at once).
-    blasts: Vec<(Option<u8>, Blast)>,
+    blasts: Vec<(Option<PlayerId>, Blast)>,
     /// Explosions the other players' games sent, to show and sound here ([`blasts_in`]).
     blasts_in: Vec<Blast>,
     /// The host's: guests that asked for the syncing screen's answer (`Effect::Sync`),
     /// with their serial: their whole area goes again at the next sweep, then the answer.
-    sync_asked: Vec<(u8, u32)>,
+    sync_asked: Vec<(PlayerId, u32)>,
     /// The host's: the last summon each guest was sent, and when ([`same_summon`]).
-    summoned: HashMap<u8, (f32, Effect)>,
+    summoned: HashMap<PlayerId, (f32, Effect)>,
     /// A guest's: the serial of the host's last answer to its `Effect::Sync`.
     pub sync_done: Option<u32>,
     /// A guest's: when the stream last set each reference's enabled flag. The host's
@@ -163,38 +164,38 @@ pub(super) struct Repl {
     /// their visuals and collision to follow ([`nvf_play::RefChanged`]).
     refreshed: Vec<u32>,
     // The host's.
-    shadows: HashMap<u8, Shadow>,
+    shadows: HashMap<PlayerId, Shadow>,
     /// References to send whole to a guest (a digest differed, or the stream started again).
-    forced: HashMap<u8, BTreeSet<u32>>,
+    forced: HashMap<PlayerId, BTreeSet<u32>>,
     /// The host's: when each reference's last change went to each guest. A digest is
     /// late by up to [`DIGEST_EVERY`] and the trip, so a reference that moves all the
     /// time (a tumbleweed in the wind) always differs from the host's copy by then; one
     /// changed within [`SETTLE`] is not a desync (two tumbleweeds were sent whole again
     /// every digest otherwise, a guest's corrections matching its changes [observed: buckallobill, in game, FNV 1.4.0.525]).
-    sent_at: HashMap<u8, HashMap<u32, f32>>,
+    sent_at: HashMap<PlayerId, HashMap<u32, f32>>,
     dirty: BTreeSet<FormId>,
     last_tick: f32,
     last_sweep: f32,
     /// The NPCs `share_npcs` found this frame, for the actor stream.
     pub host_npcs: Vec<NpcState>,
     /// Each guest's poses as last sent: when, and the pose.
-    poses: HashMap<u8, HashMap<u32, (f32, ActorPose)>>,
+    poses: HashMap<PlayerId, HashMap<u32, (f32, ActorPose)>>,
     /// What each guest's area held at the last sweep.
-    interest: HashMap<u8, usize>,
-    changes_sent: HashMap<u8, u64>,
+    interest: HashMap<PlayerId, usize>,
+    changes_sent: HashMap<PlayerId, u64>,
     desyncs: u64,
     /// The host's: guests whose stream started again and whose first digest has not come.
     /// That digest names what the guest's own save holds unlike the host's world (its
     /// syncing screen sends it before its ask, `syncing`): those go back to it as
     /// corrections, not desyncs.
-    starting: BTreeSet<u8>,
+    starting: BTreeSet<PlayerId>,
     /// The host's: until when (seconds) each guest's first digest round lasts. A digest
     /// goes in items of up to 124 references, so the round, not the first item, is what
     /// is "starting" [design].
-    start_round: std::collections::BTreeMap<u8, f32>,
+    start_round: std::collections::BTreeMap<PlayerId, f32>,
     /// The host's: references a first digest found out of step past the resend cap of its
     /// second, kept to be sent in the next seconds and not counted against the guest.
-    start_backlog: std::collections::BTreeMap<u8, std::collections::VecDeque<u32>>,
+    start_backlog: std::collections::BTreeMap<PlayerId, std::collections::VecDeque<u32>>,
     /// The host's: what those first digests sent back.
     start_fixes: u64,
     effects_sent: u64,
@@ -261,7 +262,7 @@ struct Perf {
     frames: Vec<f32>,
     /// Milliseconds spent in replication, per frame.
     spent: Vec<f32>,
-    traffic: HashMap<u8, net::Traffic>,
+    traffic: HashMap<PlayerId, net::Traffic>,
 }
 
 impl Perf {
@@ -431,7 +432,7 @@ const START_BACKLOG_MAX: usize = 4096;
 /// at most [`checks::FORCED_PER_SECOND`] a second. The excess of a first round waits in
 /// `start_backlog` (an honest guest's save may differ in many places); the excess of any
 /// other digest is a bad message.
-fn host_digest(r: &mut Repl, host_checks: &mut checks::HostChecks, id: u8, d: &Digest, now: f32, values: impl Fn(FormId) -> Option<Vec<Value>>, name: impl Fn(u32) -> String) {
+fn host_digest(r: &mut Repl, host_checks: &mut checks::HostChecks, id: PlayerId, d: &Digest, now: f32, values: impl Fn(FormId) -> Option<Vec<Value>>, name: impl Fn(u32) -> String) {
     if r.starting.remove(&id) {
         r.start_round.insert(id, now + START_ROUND);
     }
@@ -459,7 +460,7 @@ fn host_digest(r: &mut Repl, host_checks: &mut checks::HostChecks, id: u8, d: &D
 }
 
 /// Send `reference` again to guest `id` (`mine`: the host's values for it).
-fn force_ref(r: &mut Repl, id: u8, reference: u32, mine: &[Value], starting: bool, name: &impl Fn(u32) -> String) {
+fn force_ref(r: &mut Repl, id: PlayerId, reference: u32, mine: &[Value], starting: bool, name: &impl Fn(u32) -> String) {
     let rf = FormId(reference);
     let name = name(reference);
     let shadow = r.shadows.entry(id).or_default();
@@ -477,7 +478,7 @@ fn force_ref(r: &mut Repl, id: u8, reference: u32, mine: &[Value], starting: boo
 
 /// Send what a first digest round left over, as the cap allows each second.
 fn drain_start_backlog(r: &mut Repl, host_checks: &mut checks::HostChecks, now: f32, values: impl Fn(FormId) -> Option<Vec<Value>>, name: impl Fn(u32) -> String) {
-    let ids: Vec<u8> = r.start_backlog.keys().copied().collect();
+    let ids: Vec<PlayerId> = r.start_backlog.keys().copied().collect();
     for id in ids {
         while let Some(&reference) = r.start_backlog.get(&id).and_then(|q| q.front()) {
             if !host_checks.force(id, now) {
@@ -637,7 +638,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let Some(link) = coop.link.as_ref() else { return moved };
     let r = &mut coop.repl;
     let host_checks = &mut coop.checks;
-    let guests: Vec<(u8, Place, [f32; 3], f32)> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet, s.yaw))).collect();
+    let guests: Vec<(PlayerId, Place, [f32; 3], f32)> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet, s.yaw))).collect();
     let game = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
     if guests.is_empty() {
         sim.world.set_tracking(false);
@@ -651,7 +652,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     }
     sim.world.set_tracking(true);
     // The script effects the host's scripts asked for go to every guest (§7, phase 4).
-    let mut summons: Vec<(Effect, Vec<u8>)> = Vec::new();
+    let mut summons: Vec<(Effect, Vec<PlayerId>)> = Vec::new();
     if let Some(g) = game {
         let asked = std::mem::take(g.coop_effects.get_or_insert_with(Vec::new));
         let mut effects: Vec<Effect> = asked
@@ -691,10 +692,10 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         },
                         pos: s.pos,
                     };
-                    let (stranded, far): (Vec<u8>, Vec<u8>) = far.into_iter().partition(|id| {
+                    let (stranded, far): (Vec<PlayerId>, Vec<PlayerId>) = far.into_iter().partition(|id| {
                         nav.zip(guests.iter().find(|g| g.0 == *id)).is_some_and(|(graph, g)| no_way(graph, &sim.world, nav_place(g.1, g.2), to))
                     });
-                    let names = |ids: &[u8]| ids.iter().map(|i| format!("player {}", i + 1)).collect::<Vec<_>>().join(", ");
+                    let names = |ids: &[PlayerId]| ids.iter().map(|i| format!("player {}", i + 1)).collect::<Vec<_>>().join(", ");
                     info!(
                         "replication: a script moved the host to {cell} {:?}: {} go with it{}{}",
                         s.pos,
@@ -1308,7 +1309,7 @@ const DROP_STILL: f32 = 1.0;
 /// The host: a guest's dropped item or pickup (module notes), checked first
 /// (`checks::dropped`, `checks::took`): `guest` is where the guest's newest state put it.
 #[allow(clippy::type_complexity)]
-fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut checks::HostChecks, Option<&checks::Guest>, Option<&nvf_play::phys::PhysState>), sim: &mut nvf_play::sim::SimState, id: u8, l: Loose, now: f32) {
+fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut checks::HostChecks, Option<&checks::Guest>, Option<&nvf_play::phys::PhysState>), sim: &mut nvf_play::sim::SimState, id: PlayerId, l: Loose, now: f32) {
     match l {
         Loose::Dropped { local, base, count, cell, pos, rot } => {
             // In the guest's space: the cell indoors, its worldspace outdoors. A refused
@@ -1470,7 +1471,7 @@ fn perf_line(coop: &mut Coop, now: f32) {
         return;
     }
     let traffic = link.traffic();
-    let rate = |id: u8, f: fn(&net::Traffic) -> u64, t: &net::Traffic| {
+    let rate = |id: PlayerId, f: fn(&net::Traffic) -> u64, t: &net::Traffic| {
         let before = r.perf.traffic.get(&id).map_or(0, f);
         (f(t).saturating_sub(before)) as f32 / span / 1024.0
     };
@@ -1768,17 +1769,17 @@ fn near_blast(b: &Blast, feet: [f32; 3]) -> bool {
 /// one it came from (`from`), in that place and within sight of it. The place is the
 /// sender's, not the blast's own cell: a blast far from the host's player in another cell
 /// is taken to be in the host's [design].
-fn blast_audience(b: &Blast, from: Option<u8>, at: Option<Place>, guests: &[GuestAt]) -> Vec<u8> {
+fn blast_audience(b: &Blast, from: Option<PlayerId>, at: Option<Place>, guests: &[GuestAt]) -> Vec<PlayerId> {
     let Some(at) = at else { return Vec::new() };
     guests.iter().filter(|g| Some(g.0) != from && g.1 == at && near_blast(b, g.2)).map(|g| g.0).collect()
 }
 
 /// A guest, where it is: its id, place, feet and yaw.
-type GuestAt = (u8, Place, [f32; 3], f32);
+type GuestAt = (PlayerId, Place, [f32; 3], f32);
 
 /// The guests within [`fnv_game::coop::STORY_NEAR`] units of where the host stood (same
 /// place), and the others. No place known for the host: every guest is near (as before).
-fn near_guests(host: Option<(Place, [f32; 3])>, guests: &[(u8, Place, [f32; 3], f32)]) -> (Vec<u8>, Vec<u8>) {
+fn near_guests(host: Option<(Place, [f32; 3])>, guests: &[GuestAt]) -> (Vec<PlayerId>, Vec<PlayerId>) {
     let near = |place: Place, feet: [f32; 3]| {
         host.is_none_or(|(hp, hf)| hp == place && (0..3).map(|i| (feet[i] - hf[i]).powi(2)).sum::<f32>() <= fnv_game::coop::STORY_NEAR * fnv_game::coop::STORY_NEAR)
     };
@@ -1925,7 +1926,7 @@ mod tests {
     #[test]
     fn a_scripted_move_takes_the_guests_within_sight() {
         let here = Place::Interior(0x0001_2345);
-        let guests = [(0u8, here, [500.0, 0.0, 0.0], 0.0), (1, here, [3000.0, 0.0, 0.0], 0.0), (2, Place::Exterior(0xDA726), [0.0; 3], 0.0)];
+        let guests = [(0u16, here, [500.0, 0.0, 0.0], 0.0), (1, here, [3000.0, 0.0, 0.0], 0.0), (2, Place::Exterior(0xDA726), [0.0; 3], 0.0)];
         assert_eq!(near_guests(Some((here, [0.0; 3])), &guests), (vec![0], vec![1, 2]));
         assert_eq!(near_guests(None, &guests).0, vec![0, 1, 2]);
     }
