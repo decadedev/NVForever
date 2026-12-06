@@ -317,7 +317,7 @@ fn draw(
         Stage::Hold { band, label, duration_ms, .. } => {
             let (level, centre) = mini::hold_at(stage, run.spec.seed, run.stage, &run.inputs[run.stage], t).unwrap_or((0.0, 0.5));
             let left = duration_ms.saturating_sub(t) as f32 / 1000.0;
-            (level, centre, *band, 0.0, 0.5, format!("{label}  hold [E] to raise, let go to lower: keep it in the green   {left:.0}s"))
+            (level, centre, *band, 0.0, 0.5, format!("{label}  hold [E] to raise, let go to lower: keep it in the band   {left:.0}s"))
         }
     };
     let stages = run.spec.stages.len();

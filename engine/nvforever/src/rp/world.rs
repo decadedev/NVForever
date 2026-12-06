@@ -555,12 +555,21 @@ fn draw_ring(
     }
 }
 
+/// The row the progress line sits in.
+#[derive(Component)]
+struct ProgressRow;
+
+/// Where the progress line sits: over the prompt, or above the crosshair while a minigame's
+/// panel takes the space below it.
+const PROGRESS_TOP: f32 = 60.0;
+const PROGRESS_TOP_PLAYING: f32 = 36.0;
+
 /// The progress line over the prompt.
-fn draw(mut commands: Commands, w: Res<RpWorld>, mut texts: Query<(&mut Text, &mut Visibility), With<ProgressText>>, mut spawned: Local<bool>) {
+fn draw(mut commands: Commands, w: Res<RpWorld>, mini: Option<Res<super::mini::RpMini>>, mut texts: Query<(&mut Text, &mut Visibility), With<ProgressText>>, mut rows: Query<&mut Node, With<ProgressRow>>, mut spawned: Local<bool>) {
     if !*spawned {
         *spawned = true;
         commands
-            .spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: Val::Percent(60.0), justify_content: JustifyContent::Center, ..default() })
+            .spawn((ProgressRow, Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: Val::Percent(PROGRESS_TOP), justify_content: JustifyContent::Center, ..default() }))
             .with_children(|p| {
                 p.spawn((
                     ProgressText,
@@ -572,6 +581,12 @@ fn draw(mut commands: Commands, w: Res<RpWorld>, mut texts: Query<(&mut Text, &m
                 ));
             });
         return;
+    }
+    let top = Val::Percent(if mini.as_deref().is_some_and(|m| m.busy()) { PROGRESS_TOP_PLAYING } else { PROGRESS_TOP });
+    for mut row in &mut rows {
+        if row.top != top {
+            row.top = top;
+        }
     }
     let shown = w.progress.as_ref().filter(|(_, at)| at.elapsed() < SHOWN).map(|(t, _)| t.as_str());
     for (mut text, mut vis) in &mut texts {
