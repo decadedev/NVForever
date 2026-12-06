@@ -150,7 +150,6 @@ fn hit_json(h: &fnv_phys::RayHit, sim: Option<&nvf_play::sim::SimState>, index: 
 
 #[allow(clippy::too_many_arguments)]
 fn serve(
-    mut commands: Commands,
     mut ch: ResMut<Channel>,
     time: Res<Time>,
     coop: Option<Res<Coop>>,

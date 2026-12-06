@@ -197,7 +197,7 @@ pub fn timing_progress(stage: &Stage, seed: u32, stage_no: usize, presses: &[u32
 /// The level and band centre of a hold stage at `t_ms`, replayed from its press/release times.
 pub fn hold_at(stage: &Stage, seed: u32, stage_no: usize, edges: &[u32], t_ms: u32) -> Option<(f32, f32)> {
     let Stage::Hold { rise, fall, drift, .. } = stage else { return None };
-    let phase = 6.283_185 * unit(seed, stage_no as u32, 99);
+    let phase = std::f32::consts::TAU * unit(seed, stage_no as u32, 99);
     let centre = |t: u32| 0.6 + drift * 0.22 * (t as f32 / 1800.0 + phase).sin();
     let step = 20u32;
     let mut level = 0.2f32;
@@ -214,7 +214,7 @@ pub fn hold_at(stage: &Stage, seed: u32, stage_no: usize, edges: &[u32], t_ms: u
 
 fn hold_score(stage: &Stage, seed: u32, stage_no: usize, edges: &[u32]) -> f32 {
     let Stage::Hold { duration_ms, band, rise, fall, drift, .. } = stage else { return 0.0 };
-    let phase = 6.283_185 * unit(seed, stage_no as u32, 99);
+    let phase = std::f32::consts::TAU * unit(seed, stage_no as u32, 99);
     let step = 20u32;
     let (mut level, mut t, mut inside, mut total) = (0.2f32, 0u32, 0u32, 0u32);
     while t < *duration_ms {

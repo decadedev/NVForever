@@ -322,7 +322,7 @@ mod tests {
         let now = Instant::now();
         let invite = |nonce| Msg::Invite { kind: Kind::Duel, nonce }.encode();
         assert_eq!(check(&acts, 1, game::SOCIAL, 1, invite(1 << 12 | 1), now), Verdict::Drop(Reason::Rule("social: for no other player")), "to itself");
-        assert_eq!(check(&acts, 1, game::SOCIAL, 9, invite(1 << 12 | 1), now), Verdict::Drop(Reason::Rule("social: for no other player")), "no such player");
+        assert_eq!(check(&acts, 1, game::SOCIAL, MAX_PEERS as u32 + 1, invite(1 << 12 | 1), now), Verdict::Drop(Reason::Rule("social: for no other player")), "no such player");
         assert_eq!(check(&acts, 1, game::SOCIAL, 0, vec![99, 0, 0], now), Verdict::Drop(Reason::Rule("social: unreadable")));
         assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(2 << 12 | 1), now), Verdict::Drop(Reason::Rule("social: an invitation under another's nonce")));
         assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(1 << 12 | 1), now), Verdict::Accept);
