@@ -20,7 +20,7 @@
 //! buttons, quantity and status line, and the wheel's slices), `menu {op}` with `op`
 //! `open {id}` (`tools`, `certs`, `stash`, `contracts`), `close`, `click {hit, i}` (`hit`
 //! one of `row`, `tab`, `button`, `less`, `more`, `close`, `refresh`), `key {by}` (the
-//! selection moved as by the arrows); `wheel {action}` (`work`, `emotes`, `tools`,
+//! selection moved as by the arrows); `pov {third}`, `shot {path}` (a PNG of the window); `wheel {action}` (`work`, `emotes`, `tools`,
 //! `certs`, `stash`, `contracts`, `chat`, `emote:<catalogue index>`), as if picked.
 
 use crate::coop::rp_view::{place_text, LinkView};
@@ -114,8 +114,11 @@ struct Inspect<'w, 's> {
     world: Option<ResMut<'w, super::world::RpWorld>>,
     chat: Option<Res<'w, super::chat::RpChat>>,
     ui: Option<ResMut<'w, super::ui::RpUi>>,
+    mini: Option<ResMut<'w, super::mini::RpMini>>,
     index: Option<Res<'w, SearchIndex>>,
     visuals: Query<'w, 's, (&'static nvf_play::RefVisual, &'static GlobalTransform)>,
+    control: Option<ResMut<'w, nvf_play::control::PlayerControl>>,
+    commands: Commands<'w, 's>,
 }
 
 /// A form's editor ID, from the console's search index (built the first time the console
@@ -158,7 +161,7 @@ fn serve(
     mut exit: MessageWriter<AppExit>,
     inspect: Inspect,
 ) {
-    let Inspect { mut phys, sim, target, mut world, chat, mut ui, index, visuals } = inspect;
+    let Inspect { mut phys, sim, target, mut world, chat, mut ui, mut mini, index, visuals, mut control, mut commands } = inspect;
     let dt = time.delta_secs();
     if dt > 0.0 {
         ch.fps = if ch.fps == 0.0 { 1.0 / dt } else { ch.fps * 0.95 + 0.05 / dt };
@@ -327,6 +330,39 @@ fn serve(
             let ok = world.as_deref_mut().is_some_and(|w| super::world::send_work(w, coop.as_deref(), key));
             json!({ "id": id, "ok": ok })
         }
+        // `mini`: {"kind": "herbalism", "seed": 7} starts a preset here; {"press": true|false} presses
+        // or lets go of E for it; no arguments reports.
+        "mini" => match mini.as_deref_mut() {
+            Some(m) => match args.get("kind").and_then(Value::as_str).map(|k| m.dev_start(k, args.get("seed").and_then(Value::as_u64).unwrap_or(1) as u32)) {
+                Some(Err(e)) => json!({ "id": id, "ok": false, "error": e }),
+                _ => {
+                    if let Some(p) = args.get("press").and_then(Value::as_bool) {
+                        m.injected.push(p);
+                    }
+                    json!({ "id": id, "ok": true, "mini": m.report() })
+                }
+            },
+            None => json!({ "id": id, "ok": false, "error": "no minigames" }),
+        },
+        // `pov {third}`: the player's own view from outside or not, as Toggle POV would.
+        "pov" => match control.as_deref_mut() {
+            Some(c) => {
+                if let Some(t) = args.get("third").and_then(Value::as_bool) {
+                    c.pov = if t { nvf_play::control::Pov::Third } else { nvf_play::control::Pov::First };
+                }
+                json!({ "id": id, "ok": true, "third": c.pov == nvf_play::control::Pov::Third })
+            }
+            None => json!({ "id": id, "ok": false, "error": "no player control" }),
+        },
+        // `shot {path}`: the window as it is drawn, saved as a PNG there (a QA folder, never the
+        // game's); the file appears a frame or two later.
+        "shot" => match args.get("path").and_then(Value::as_str) {
+            Some(path) => {
+                commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk(std::path::PathBuf::from(path)));
+                json!({ "id": id, "ok": true, "path": path })
+            }
+            None => json!({ "id": id, "ok": false, "error": "shot needs a path" }),
+        },
         "ui" => match ui.as_deref() {
             Some(ui) => json!({ "id": id, "ok": true, "ui": ui.report() }),
             None => json!({ "id": id, "ok": false, "error": "no RP interface" }),

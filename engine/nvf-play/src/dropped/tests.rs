@@ -75,6 +75,25 @@ fn cells_of_a_created_reference() {
 }
 
 #[test]
+fn a_scaled_created_reference_is_drawn_at_its_scale() {
+    // SetScale on a created reference (FALLOUT RP's world objects: a quarry rock at 0.27) is
+    // drawn at that size, and a new scale redraws it.
+    let ix = index();
+    let int = RenderCell::Interior(CELL_INT);
+    let mut s = state(Some(CELL_INT), [1.0, 2.0, 3.0]);
+    s.scale = Some(0.25);
+    let created = |s: &RefState| Placed::wanted(&ix, [(FormId(DROPPED), s)].into_iter());
+    let drawn = created(&s);
+    let at = drawn[&DROPPED].affine();
+    assert!((at.matrix3.x_axis.length() - 0.25).abs() < 1e-6, "drawn at a quarter size");
+    assert_eq!(at.translation, Vec3::new(1.0, 2.0, 3.0).into());
+    s.scale = Some(0.5);
+    assert_eq!(plan(&created(&s), &drawn, |c| c == int), Plan { moved: vec![DROPPED], ..Default::default() });
+    s.scale = None;
+    assert_eq!(created(&s)[&DROPPED].scale, 1.0);
+}
+
+#[test]
 fn a_drop_becomes_a_spawn_and_a_take_a_despawn() {
     let ix = index();
     let int = RenderCell::Interior(CELL_INT);
@@ -83,7 +102,7 @@ fn a_drop_becomes_a_spawn_and_a_take_a_despawn() {
     let loaded = |c: RenderCell| c == int;
     // Dropped in the loaded interior: drawn there, at the simulation's pose.
     let wanted = created(&s);
-    assert_eq!(wanted[&DROPPED], Placed { cell: int, pos: [1.0, 2.0, 3.0], rot: [0.0; 3] });
+    assert_eq!(wanted[&DROPPED], Placed { cell: int, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], scale: 1.0 });
     let p = plan(&wanted, &BTreeMap::new(), loaded);
     assert_eq!(p, Plan { spawn: vec![DROPPED], ..Default::default() });
     let drawn = wanted.clone();
@@ -214,7 +233,7 @@ fn a_dynamic_drop_falls_settles_and_is_written_back() {
     let local = Iso { translation: [0.0, 0.0, 2.0], rotation: Iso::IDENTITY.rotation };
     let pose = RefPose { form_id: DROPPED, position: start, rotation: ref_rotation([0.0; 3]), scale: 1.0 };
     phys.world.add_ref(&pose, &[object(Motion::Dynamic, 3.0, local)]);
-    phys.created.insert(DROPPED, CreatedBody { local: Some(local), dynamic: true, start, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
+    phys.created.insert(DROPPED, CreatedBody { local: Some(local), dynamic: true, start, scale: 1.0, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
     let mut moved_once = false;
     for _ in 0..600 {
         phys.world.step();
@@ -248,7 +267,7 @@ fn a_body_that_moves_into_the_next_square_changes_cell() {
     let pose = RefPose { form_id: DROPPED, position: start, rotation: ref_rotation([0.0; 3]), scale: 1.0 };
     // Not dynamic in the model: nothing is written back.
     phys.world.add_ref(&pose, &[object(Motion::Static, 3.0, Iso::IDENTITY)]);
-    phys.created.insert(DROPPED, CreatedBody { local: Some(Iso::IDENTITY), dynamic: false, start, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
+    phys.created.insert(DROPPED, CreatedBody { local: Some(Iso::IDENTITY), dynamic: false, start, scale: 1.0, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
     assert!(phys.settle_created(&ix, WORLD, &mut sim).is_empty());
     // Dynamic, with no floor, pushed east: written back with the new square's cell.
     phys.world.remove_ref(DROPPED);
@@ -272,7 +291,7 @@ fn falling_through_the_world_puts_it_back_without_collision() {
     let mut pose = RefPose { form_id: DROPPED, position: start, rotation: ref_rotation([0.0; 3]), scale: 1.0 };
     pose.position[2] = start[2] - crate::phys::CREATED_FELL_THROUGH - 100.0;
     phys.world.add_ref(&pose, &[object(Motion::Dynamic, 3.0, Iso::IDENTITY)]);
-    phys.created.insert(DROPPED, CreatedBody { local: Some(Iso::IDENTITY), dynamic: true, start, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
+    phys.created.insert(DROPPED, CreatedBody { local: Some(Iso::IDENTITY), dynamic: true, start, scale: 1.0, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
     phys.world.step();
     phys.settle_created(&ix, WORLD, &mut sim);
     assert!(!phys.has_collision(DROPPED));

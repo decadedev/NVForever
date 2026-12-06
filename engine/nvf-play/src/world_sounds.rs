@@ -2441,6 +2441,7 @@ mod tests {
                         local: Some(Iso::IDENTITY),
                         dynamic: true,
                         start: pos,
+                        scale: 1.0,
                         added_at: 0.0,
                         settled: false,
                         marks: 0,

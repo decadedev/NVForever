@@ -81,6 +81,8 @@ pub struct Placed {
     pub cell: RenderCell,
     pub pos: [f32; 3],
     pub rot: [f32; 3],
+    /// SetScale's, else 1 (a created reference has no placement scale).
+    pub scale: f32,
 }
 
 impl Placed {
@@ -88,15 +90,21 @@ impl Placed {
     pub fn wanted<'a>(index: &WorldIndex, created: impl Iterator<Item = (FormId, &'a RefState)>) -> BTreeMap<u32, Placed> {
         created
             .filter(|(_, s)| present(s))
-            .filter_map(|(id, s)| Some((id.0, Placed { cell: render_cell(index, s)?, pos: s.pos, rot: s.rot })))
+            .filter_map(|(id, s)| Some((id.0, Placed { cell: render_cell(index, s)?, pos: s.pos, rot: s.rot, scale: created_scale(s) })))
             .collect()
     }
 
-    /// Placement in game space: `p' = pos + R(rot) p` (created references have scale 1).
+    /// Placement in game space: `p' = pos + R(rot) scale p`.
     pub fn affine(&self) -> Affine3A {
         let m = Mat3::from_cols_array(&ref_rotation(self.rot)).transpose(); // row-major
-        Affine3A::from_mat3_translation(m, Vec3::from_array(self.pos))
+        Affine3A::from_mat3_translation(m * self.scale, Vec3::from_array(self.pos))
     }
+}
+
+/// The scale a created reference is drawn and collides at: SetScale's, else 1. A server's
+/// world objects (FALLOUT RP's quarry rocks, plants) are created references scaled this way.
+pub fn created_scale(s: &RefState) -> f32 {
+    s.scale.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(1.0)
 }
 
 /// What to change so that the drawn created references match the simulation.
@@ -117,7 +125,7 @@ pub fn plan(wanted: &BTreeMap<u32, Placed>, drawn: &BTreeMap<u32, Placed>, loade
     for (&id, d) in drawn {
         match wanted.get(&id) {
             Some(w) if w.cell == d.cell && loaded(w.cell) => {
-                if w.pos != d.pos || w.rot != d.rot {
+                if w.pos != d.pos || w.rot != d.rot || w.scale != d.scale {
                     p.moved.push(id);
                 }
             }
@@ -335,7 +343,7 @@ fn sync_drawn(
                 let Some(r) = drawn.0.get(&id) else { continue };
                 let Some(origin) = cells.get(r.cell_entity).ok().map(|(_, _, t)| t.translation) else { continue };
                 let Ok(mut t) = transforms.get_mut(r.root) else { continue };
-                let at = p.drawn_ref_pose(id).map_or_else(|| r.at.affine(), |(pos, rot)| crate::moved::ref_affine_matrix(pos, &rot, 1.0));
+                let at = p.drawn_ref_pose(id).map_or_else(|| r.at.affine(), |(pos, rot)| crate::moved::ref_affine_matrix(pos, &rot, r.at.scale));
                 *t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-origin) * at));
             }
         }
@@ -379,7 +387,7 @@ fn sync_drawn(
     for &id in phys.as_deref().map_or(&[][..], |p| &p.between.redraw) {
         let Some(r) = drawn.0.get(&id) else { continue };
         let (Ok(mut t), Some((_, origin))) = (transforms.get_mut(r.root), loaded.get(&r.at.cell)) else { continue };
-        let at = phys.as_deref().and_then(|p| p.drawn_ref_pose(id)).map_or_else(|| r.at.affine(), |(pos, rot)| crate::moved::ref_affine_matrix(pos, &rot, 1.0));
+        let at = phys.as_deref().and_then(|p| p.drawn_ref_pose(id)).map_or_else(|| r.at.affine(), |(pos, rot)| crate::moved::ref_affine_matrix(pos, &rot, r.at.scale));
         *t = Transform::from_matrix(Mat4::from(Affine3A::from_translation(-*origin) * at));
     }
     let mut pending_spawn = false;

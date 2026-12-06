@@ -608,14 +608,14 @@ fn tick(ui: ResMut<RpUi>, real: Res<Time<Real>>, free: Free, mut sounds: Message
 
 /// The game's controls off and the pointer free while a window or the wheel is up (the
 /// chat's line also keeps the keyboard), a few frames longer once they go.
-fn controls(mut ui: ResMut<RpUi>, chat: Option<Res<super::chat::RpChat>>, mut field: ResMut<nvf_play::bindings::TextFieldOpen>, mut overlay: ResMut<nvf_play::bindings::OverlayPointer>) {
+fn controls(mut ui: ResMut<RpUi>, chat: Option<Res<super::chat::RpChat>>, mini: Option<Res<super::mini::RpMini>>, mut field: ResMut<nvf_play::bindings::TextFieldOpen>, mut overlay: ResMut<nvf_play::bindings::OverlayPointer>) {
     let busy = ui.busy();
     if busy {
         ui.linger = 3;
     } else {
         ui.linger = ui.linger.saturating_sub(1);
     }
-    let keys = busy || ui.linger > 0 || chat.as_deref().is_some_and(|c| c.open);
+    let keys = busy || ui.linger > 0 || chat.as_deref().is_some_and(|c| c.open) || mini.as_deref().is_some_and(|m| m.busy());
     if field.0 != keys {
         field.0 = keys;
     }

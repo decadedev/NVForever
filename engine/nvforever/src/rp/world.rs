@@ -107,6 +107,9 @@ pub struct RpWorld {
     pending_show: Vec<u32>,
     /// The newest progress line and when it came.
     progress: Option<(String, Instant)>,
+    /// The newest strike of a piece of work (`of` strikes to finish), for the ring round the
+    /// crosshair.
+    ring: Option<Ring>,
     last_strike: Option<Instant>,
     pub strikes_sent: u32,
     /// E on a service object: the window it asks for (taken by `super::ui`).
@@ -122,6 +125,34 @@ impl RpWorld {
 #[derive(Component)]
 struct ProgressText;
 
+/// How far the work at the crosshair has got: the ring drawn round it (`draw_ring`).
+#[derive(Clone, Debug)]
+struct Ring {
+    step: u64,
+    of: u64,
+    at: Instant,
+    /// What the finished piece of work gave ("+1 Copper Ore  +4 Mining XP"); empty while working.
+    got: String,
+    rare: bool,
+}
+
+#[derive(Component)]
+struct RingRoot;
+
+#[derive(Component)]
+struct RingDot(usize);
+
+#[derive(Component)]
+struct RingText;
+
+/// Beads in the ring, and its radius and bead size in pixels.
+const BEADS: usize = 32;
+const RING_RADIUS: f32 = 46.0;
+const BEAD: f32 = 7.0;
+/// How long the ring stays after the last strike, and after the last one lands.
+const RING_WORKING: Duration = Duration::from_millis(1700);
+const RING_DONE: Duration = Duration::from_millis(2600);
+
 pub struct RpWorldPlugin;
 
 impl Plugin for RpWorldPlugin {
@@ -129,7 +160,7 @@ impl Plugin for RpWorldPlugin {
         app.init_resource::<RpWorld>()
             .add_systems(Update, (take, place).chain().in_set(PlaySet::Sync))
             .add_systems(Update, (target, work).chain().in_set(PlaySet::Activation).after(nvf_play::activate::Targeting).before(nvf_play::activate::Activating))
-            .add_systems(Update, draw.in_set(PlaySet::Ui))
+            .add_systems(Update, (draw, draw_ring).in_set(PlaySet::Ui))
             .add_systems(Update, blows.in_set(PlaySet::Sync));
     }
 }
@@ -222,7 +253,13 @@ fn take(mut w: ResMut<RpWorld>, mut script: Option<ResMut<ScriptState>>) {
                 let (step, of) = (v.get("step").and_then(Value::as_u64).unwrap_or(0), v.get("of").and_then(Value::as_u64).unwrap_or(0));
                 let bar = if of > 0 { format!("  [{}{}]", "#".repeat(step.min(of) as usize), "-".repeat(of.saturating_sub(step) as usize)) } else { String::new() };
                 info!("rp: work: {text}{bar}");
-                w.progress = Some((format!("{text}{bar}"), Instant::now()));
+                if of > 0 {
+                    // Strikes and finds are the ring's; the text line stays for refusals.
+                    let rare = v.get("rare").and_then(Value::as_bool).unwrap_or(false);
+                    w.ring = Some(Ring { step, of, at: Instant::now(), got: if step >= of { text.clone() } else { String::new() }, rare });
+                } else {
+                    w.progress = Some((format!("{text}{bar}"), Instant::now()));
+                }
                 // Server-chosen effects: only a sound or the player's own idle.
                 if let (Some(line), Some(st)) = (v.get("con").and_then(Value::as_str), script.as_deref_mut()) {
                     let lower = line.to_ascii_lowercase();
@@ -438,6 +475,84 @@ fn send(w: &mut RpWorld, coop: Option<&Coop>, key: u32, swing: Option<u32>) -> b
         info!("rp: work on object {key}");
     }
     ok
+}
+
+/// The ring of beads round the crosshair: one bead lit for each share of the work done, all of
+/// them flashing when it lands, with what it gave under it (gold for a rare find). Lives only
+/// while the work does; the world and the other players go on behind it.
+fn draw_ring(
+    mut commands: Commands,
+    w: Res<RpWorld>,
+    mut roots: Query<&mut Visibility, With<RingRoot>>,
+    mut dots: Query<(&RingDot, &mut BackgroundColor)>,
+    mut texts: Query<(&mut Text, &mut TextColor), With<RingText>>,
+    mut spawned: Local<bool>,
+) {
+    if !*spawned {
+        *spawned = true;
+        commands
+            .spawn((RingRoot, Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), top: Val::Percent(50.0), width: Val::Px(0.0), height: Val::Px(0.0), ..default() }, Visibility::Hidden))
+            .with_children(|p| {
+                for i in 0..BEADS {
+                    let a = i as f32 / BEADS as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    p.spawn((
+                        RingDot(i),
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: Val::Px(RING_RADIUS * a.cos() - BEAD / 2.0),
+                            top: Val::Px(RING_RADIUS * a.sin() - BEAD / 2.0),
+                            width: Val::Px(BEAD),
+                            height: Val::Px(BEAD),
+                            border_radius: BorderRadius::MAX,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(1.0, 0.76, 0.28, 0.18)),
+                    ));
+                }
+                p.spawn((
+                    RingText,
+                    Text::new(""),
+                    TextFont { font_size: FontSize::Px(21.0), ..default() },
+                    TextColor(Color::srgb(1.0, 0.76, 0.28)),
+                    TextShadow::default(),
+                    Node { position_type: PositionType::Absolute, left: Val::Px(-260.0), top: Val::Px(RING_RADIUS + 18.0), width: Val::Px(520.0), justify_content: JustifyContent::Center, ..default() },
+                ));
+            });
+        return;
+    }
+    let live = w.ring.as_ref().filter(|r| r.at.elapsed() < if r.step >= r.of { RING_DONE } else { RING_WORKING });
+    for mut vis in &mut roots {
+        let want = if live.is_some() { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != want {
+            *vis = want;
+        }
+    }
+    let Some(r) = live else { return };
+    let done = r.step >= r.of;
+    let age = r.at.elapsed().as_secs_f32();
+    let lit = if done { BEADS } else { ((r.step as f32 / r.of.max(1) as f32) * BEADS as f32).round() as usize };
+    // The beads of a landed piece of work flash white and settle to amber (gold when rare).
+    let flash = if done { (1.0 - age / 0.35).clamp(0.0, 1.0) } else { 0.0 };
+    let fade = if done { (1.0 - (age - 1.8) / 0.8).clamp(0.0, 1.0) } else { 1.0 };
+    let (cr, cg, cb) = if r.rare { (1.0, 0.86, 0.2) } else { (1.0, 0.76, 0.28) };
+    for (d, mut bg) in &mut dots {
+        let on = d.0 < lit;
+        let c = if on {
+            Color::srgba(cr + (1.0 - cr) * flash, cg + (1.0 - cg) * flash, cb + (1.0 - cb) * flash, 0.95 * fade)
+        } else {
+            Color::srgba(cr, cg, cb, 0.18 * fade)
+        };
+        if bg.0 != c {
+            bg.0 = c;
+        }
+    }
+    for (mut text, mut colour) in &mut texts {
+        let line = if done { if r.rare { format!("RARE FIND  {}", r.got) } else { r.got.clone() } } else { String::new() };
+        if text.0 != line {
+            text.0 = line;
+        }
+        colour.0 = Color::srgba(cr, cg, cb, fade);
+    }
 }
 
 /// The progress line over the prompt.

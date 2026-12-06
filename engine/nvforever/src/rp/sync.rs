@@ -142,7 +142,7 @@ fn sync(
     mut script: Option<ResMut<ScriptState>>,
     mut corner: Option<ResMut<CornerMessages>>,
     loading: Option<Res<nvf_play::loading::Loading>>,
-    (mut chat, mut world): (ResMut<super::chat::RpChat>, ResMut<super::world::RpWorld>),
+    (mut chat, mut world, mut mini): (ResMut<super::chat::RpChat>, ResMut<super::world::RpWorld>, ResMut<super::mini::RpMini>),
     mut ui: Option<ResMut<super::ui::RpUi>>,
 ) {
     let Some(mut coop) = coop else { return };
@@ -190,6 +190,7 @@ fn sync(
                 }
             }
             Some(kind::PLACE | kind::OBJ | kind::PROGRESS) => world.inbox.push(item),
+            Some(kind::MINI) => mini.inbox.push(item),
             Some(kind::SPOT) => {
                 let Some(v) = rp::decode_text(&item).and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(&t).ok()) else { continue };
                 let form = v.get("form").and_then(|f| f.as_u64()).unwrap_or(0) as u32;

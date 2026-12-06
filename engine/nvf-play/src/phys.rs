@@ -465,6 +465,8 @@ pub struct CreatedBody {
     pub dynamic: bool,
     /// Its position when its collision was added.
     pub start: [f32; 3],
+    /// The scale it was built at (`dropped::created_scale`): built again when SetScale changes it.
+    pub scale: f32,
     /// The game seconds the world had stepped then (`PhysWorld::stepped_secs`).
     pub added_at: f64,
     /// At rest (its body asleep) since it last moved.
@@ -878,7 +880,7 @@ impl PhysState {
             // Not moved yet: drawn at its placement, which the simulation still holds.
             Some(p) if !p.moved => return None,
             Some(p) => (p.local, p.scale),
-            None => self.created.get(&id).and_then(|c| c.local.filter(|_| c.dynamic)).map(|l| (l, 1.0))?,
+            None => self.created.get(&id).and_then(|c| c.local.filter(|_| c.dynamic).map(|l| (l, c.scale)))?,
         };
         let b = self.world.drawn_ref_body(id, 0, self.draw_alpha())?;
         Some(dropped::ref_pose_from_body(&b, &local, scale))
@@ -1388,7 +1390,7 @@ impl PhysState {
     /// replication sends a guest's carried object to the host with it.
     pub fn ref_pose_now(&self, id: u32) -> Option<([f32; 3], [f32; 3], bool)> {
         let (local, scale) = match self.created.get(&id) {
-            Some(cb) => cb.local.filter(|_| cb.dynamic).map(|l| (l, 1.0))?,
+            Some(cb) => cb.local.filter(|_| cb.dynamic).map(|l| (l, cb.scale))?,
             None => self.placed_dynamic.get(&id).map(|p| (p.local, p.scale))?,
         };
         let b = self.world.ref_bodies(id).first().copied()?;
@@ -1420,9 +1422,14 @@ impl PhysState {
     pub fn repose_ref(&mut self, ctx: &LoadCtx, id: u32, now: f64) {
         let Some(s) = ctx.sim.world.peek(FormId(id)) else { return };
         let single = match self.created.get(&id) {
-            Some(cb) => cb.local.filter(|_| cb.dynamic).map(|l| (l, 1.0)),
+            Some(cb) => cb.local.filter(|_| cb.dynamic).map(|l| (l, cb.scale)),
             None => self.placed_dynamic.get(&id).map(|p| (p.local, p.scale)),
         };
+        // A created reference SetScale resized: its collision is built again at the new size.
+        if self.created.get(&id).is_some_and(|cb| (cb.scale - dropped::created_scale(s)).abs() > 1e-3) {
+            self.rebuild_moved(ctx, id, 0.0);
+            return;
+        }
         // A pose another game owns (`follow_only`): a placed body is moved there as it
         // is, not built again at every pose that comes in (a co-op guest following the
         // host's tumbleweeds rebuilt each about 11 times a second, #5002). A created one
@@ -1645,7 +1652,8 @@ impl PhysState {
             Some((_, o)) => Arc::new(vec![o.clone()]),
             None => objects,
         };
-        let pose = RefPose { form_id: id, position: s.pos, rotation: ref_rotation(s.rot), scale: 1.0 };
+        let scale = dropped::created_scale(s);
+        let pose = RefPose { form_id: id, position: s.pos, rotation: ref_rotation(s.rot), scale };
         // A panic converting or adding the bodies (`nvf_assets::guard`): no collision for
         // this reference, and nothing of it left in the world.
         let rep = match nvf_assets::guard::guarded(|| Ok(self.world.add_ref(&pose, &objects))) {
@@ -1678,7 +1686,7 @@ impl PhysState {
             self.lift_out_of_terrain(id);
         }
         let added_at = self.world.stepped_secs();
-        self.created.insert(id, CreatedBody { local, dynamic, start: s.pos, added_at, settled: false, marks: 0, rested_at: None, sank: false });
+        self.created.insert(id, CreatedBody { local, dynamic, start: s.pos, scale, added_at, settled: false, marks: 0, rested_at: None, sank: false });
         self.bump_ref_cell_or_created();
         true
     }

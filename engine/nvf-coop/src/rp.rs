@@ -36,6 +36,8 @@ pub mod kind {
     pub const WORK: u8 = 0x88;
     pub const PROGRESS: u8 = 0x89;
     pub const ROSTER: u8 = 0x8A;
+    /// A profession minigame: server to client a `mini::Start`, client to server a `mini::Done`.
+    pub const MINI: u8 = 0x8C;
     pub const FIRST: u8 = 0x80;
     pub const LAST: u8 = 0x8F;
 }

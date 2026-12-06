@@ -1,0 +1,374 @@
+//! Profession minigames as pure functions of time and input, shared by the game and the
+//! server so they can never disagree.
+//!
+//! A minigame is a [`Spec`]: a few [`Stage`]s, each one of two mechanics:
+//! - **Timing**: a cursor sweeps a bar and the player presses once per round while it is in a
+//!   zone (herbalism's precise pick, a smith's hammer strikes, a salvager's notches, a
+//!   scavenger's probes of hidden spots).
+//! - **Hold**: holding raises a level, letting go lets it fall, and the player keeps it in a band
+//!   that may drift (cooking's heat, a fish's tension, watering a crop).
+//!
+//! The server sends a [`Start`] (`MINI` 0x8C), the game plays it locally in real time (the world
+//! and the other players keep going), then sends [`Done`] with only the player's *inputs*: the
+//! press times. The server replays them through [`simulate`] to get the [`Outcome`], so a client
+//! cannot claim a score it did not play, and headless tests can play a whole minigame with a
+//! list of numbers. Everything random comes from the spec's seed.
+
+use serde::{Deserialize, Serialize};
+
+/// One mechanic of a minigame. Fractions are of the bar (0 to 1); times are milliseconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mech", rename_all = "snake_case")]
+pub enum Stage {
+    /// Press once per round while the sweeping cursor is in the zone.
+    Timing {
+        rounds: u8,
+        /// One sweep there and back at the first round.
+        period_ms: u32,
+        /// Width of the zone at the first round.
+        zone: f32,
+        /// Width of the perfect centre of the zone.
+        perfect: f32,
+        /// How much narrower the zone is each round (a share of the width).
+        #[serde(default)]
+        shrink: f32,
+        /// How much faster the cursor is each round (a share of the speed).
+        #[serde(default)]
+        speed_up: f32,
+        /// The zone is not drawn: a press probes for it (scavenging).
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        label: String,
+    },
+    /// Keep a level in a band by holding and releasing.
+    Hold {
+        duration_ms: u32,
+        /// Width of the band.
+        band: f32,
+        /// Level gained per second held, and lost per second let go.
+        rise: f32,
+        fall: f32,
+        /// How far the band wanders (0: it stays put).
+        #[serde(default)]
+        drift: f32,
+        #[serde(default)]
+        label: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spec {
+    /// The profession it is for ("herbalism", "smithing", ...).
+    pub kind: String,
+    pub title: String,
+    pub seed: u32,
+    pub stages: Vec<Stage>,
+}
+
+/// Server to client: play this.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    pub id: u32,
+    /// The world object it belongs to, if any.
+    #[serde(default)]
+    pub node: u32,
+    pub spec: Spec,
+}
+
+/// Client to server: what the player did. `inputs[i]` is stage i's: for a timing stage the press
+/// times, for a hold stage the times of pressing and letting go, alternating (ms from the
+/// stage's start). `aborted` when the player walked away or pressed cancel.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Done {
+    pub id: u32,
+    pub inputs: Vec<Vec<u32>>,
+    #[serde(default)]
+    pub aborted: bool,
+}
+
+/// What a played minigame earned.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    /// 0 to 100.
+    pub score: u8,
+    /// Rounds struck dead centre.
+    pub perfect: u8,
+    /// Each stage's own 0 to 100.
+    pub stages: Vec<u8>,
+}
+
+/// A lead-in before the first round, and the pause after each press, in ms.
+pub const LEAD_IN_MS: u32 = 700;
+pub const COOLDOWN_MS: u32 = 450;
+/// A round the player lets pass ends after this many sweeps.
+pub const TIMEOUT_SWEEPS: f32 = 2.0;
+
+/// Deterministic value in [0, 1) from the seed and two counters.
+pub fn unit(seed: u32, a: u32, b: u32) -> f32 {
+    let mut x = (u64::from(seed) << 32) ^ (u64::from(a) << 16) ^ u64::from(b) ^ 0x9E37_79B9_7F4A_7C15;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    (x >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// A triangle wave: 0 to 1 and back each unit of `x`.
+pub fn tri(x: f32) -> f32 {
+    1.0 - (2.0 * x.fract() - 1.0).abs()
+}
+
+/// One round of a timing stage: where it starts and what it looks like.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Round {
+    pub start_ms: u32,
+    pub period_ms: f32,
+    pub center: f32,
+    pub width: f32,
+}
+
+impl Round {
+    /// Where the cursor is `t` ms into the round.
+    pub fn cursor(&self, t_ms: f32) -> f32 {
+        tri(t_ms / self.period_ms)
+    }
+
+    pub fn timeout_ms(&self) -> u32 {
+        (self.period_ms * TIMEOUT_SWEEPS) as u32
+    }
+}
+
+fn round_of(stage: &Stage, seed: u32, stage_no: usize, r: usize, start_ms: u32) -> Option<Round> {
+    let Stage::Timing { period_ms, zone, perfect, shrink, speed_up, .. } = stage else { return None };
+    let period = *period_ms as f32 / (1.0 + speed_up * r as f32);
+    let width = (zone * (1.0 - shrink * r as f32)).max(perfect * 1.5);
+    let center = 0.2 + 0.6 * unit(seed, stage_no as u32, r as u32);
+    Some(Round { start_ms, period_ms: period, center, width })
+}
+
+/// How one round of a timing stage went.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Struck {
+    /// 0 to 1: 1 for dead centre, 0.4 at the zone's edge, 0 outside it or no press.
+    pub score: f32,
+    pub perfect: bool,
+    /// Where the cursor was, and when the round ended.
+    pub cursor: f32,
+    pub at_ms: u32,
+    pub pressed: bool,
+}
+
+fn strike(round: &Round, perfect: f32, presses: &[u32]) -> Struck {
+    let end = round.start_ms + round.timeout_ms();
+    match presses.iter().copied().find(|p| *p >= round.start_ms && *p < end) {
+        Some(p) => {
+            let cursor = round.cursor((p - round.start_ms) as f32);
+            let d = (cursor - round.center).abs();
+            let half = round.width / 2.0;
+            let is_perfect = d <= perfect / 2.0;
+            let score = if is_perfect { 1.0 } else if d <= half { 1.0 - 0.6 * (d / half) } else { 0.0 };
+            Struck { score, perfect: is_perfect, cursor, at_ms: p, pressed: true }
+        }
+        None => Struck { score: 0.0, perfect: false, cursor: 0.0, at_ms: end, pressed: false },
+    }
+}
+
+/// A timing stage replayed from its presses: each finished round, and the round now under way
+/// at `now_ms` (None once all are done).
+pub fn timing_progress(stage: &Stage, seed: u32, stage_no: usize, presses: &[u32], now_ms: u32) -> (Vec<(Round, Struck)>, Option<Round>) {
+    let Stage::Timing { rounds, perfect, .. } = stage else { return (Vec::new(), None) };
+    let mut done = Vec::new();
+    let mut start = LEAD_IN_MS;
+    for r in 0..*rounds as usize {
+        let Some(round) = round_of(stage, seed, stage_no, r, start) else { break };
+        let s = strike(&round, *perfect, presses);
+        // A round is over at its press or its timeout; later than `now` it is still running.
+        if s.at_ms >= now_ms && !(s.pressed && s.at_ms < now_ms) {
+            return (done, Some(round));
+        }
+        start = s.at_ms + COOLDOWN_MS;
+        done.push((round, s));
+    }
+    (done, None)
+}
+
+/// The level and band centre of a hold stage at `t_ms`, replayed from its press/release times.
+pub fn hold_at(stage: &Stage, seed: u32, stage_no: usize, edges: &[u32], t_ms: u32) -> Option<(f32, f32)> {
+    let Stage::Hold { rise, fall, drift, .. } = stage else { return None };
+    let phase = 6.283_185 * unit(seed, stage_no as u32, 99);
+    let centre = |t: u32| 0.6 + drift * 0.22 * (t as f32 / 1800.0 + phase).sin();
+    let step = 20u32;
+    let mut level = 0.2f32;
+    let mut t = 0u32;
+    while t < t_ms {
+        // Held when an odd number of edges have passed: down, up, down, up...
+        let held = edges.iter().filter(|e| **e <= t).count() % 2 == 1;
+        let dt = step as f32 / 1000.0;
+        level = (level + if held { rise * dt } else { -fall * dt }).clamp(0.0, 1.0);
+        t += step;
+    }
+    Some((level, centre(t_ms)))
+}
+
+fn hold_score(stage: &Stage, seed: u32, stage_no: usize, edges: &[u32]) -> f32 {
+    let Stage::Hold { duration_ms, band, rise, fall, drift, .. } = stage else { return 0.0 };
+    let phase = 6.283_185 * unit(seed, stage_no as u32, 99);
+    let step = 20u32;
+    let (mut level, mut t, mut inside, mut total) = (0.2f32, 0u32, 0u32, 0u32);
+    while t < *duration_ms {
+        let held = edges.iter().filter(|e| **e <= t).count() % 2 == 1;
+        let dt = step as f32 / 1000.0;
+        level = (level + if held { rise * dt } else { -fall * dt }).clamp(0.0, 1.0);
+        let centre = 0.6 + drift * 0.22 * (t as f32 / 1800.0 + phase).sin();
+        if (level - centre).abs() <= band / 2.0 {
+            inside += 1;
+        }
+        total += 1;
+        t += step;
+    }
+    inside as f32 / total.max(1) as f32
+}
+
+/// Total length of a stage if played to the end, ms (a timing stage's is the worst case).
+pub fn stage_len_ms(stage: &Stage, seed: u32, stage_no: usize) -> u32 {
+    match stage {
+        Stage::Hold { duration_ms, .. } => *duration_ms,
+        Stage::Timing { rounds, .. } => {
+            let mut t = LEAD_IN_MS;
+            for r in 0..*rounds as usize {
+                if let Some(round) = round_of(stage, seed, stage_no, r, t) {
+                    t += round.timeout_ms() + COOLDOWN_MS;
+                }
+            }
+            t
+        }
+    }
+}
+
+/// Replay `inputs` against `spec`.
+pub fn simulate(spec: &Spec, inputs: &[Vec<u32>]) -> Outcome {
+    let mut out = Outcome::default();
+    let mut total = 0.0;
+    for (i, stage) in spec.stages.iter().enumerate() {
+        let mine: &[u32] = inputs.get(i).map_or(&[], |v| v.as_slice());
+        let share = match stage {
+            Stage::Timing { rounds, .. } => {
+                let (done, _) = timing_progress(stage, spec.seed, i, mine, u32::MAX);
+                out.perfect = out.perfect.saturating_add(done.iter().filter(|(_, s)| s.perfect).count() as u8);
+                done.iter().map(|(_, s)| s.score).sum::<f32>() / f32::from((*rounds).max(1))
+            }
+            Stage::Hold { .. } => hold_score(stage, spec.seed, i, mine),
+        };
+        out.stages.push((share * 100.0).round() as u8);
+        total += share;
+    }
+    out.score = (total / spec.stages.len().max(1) as f32 * 100.0).round() as u8;
+    out
+}
+
+/// The standard minigame for a profession, seeded (the server may change any number: these are
+/// starting points for its content).
+pub fn preset(kind: &str, seed: u32) -> Option<Spec> {
+    let timing = |rounds, period_ms, zone, perfect, shrink, speed_up, hidden, label: &str| Stage::Timing { rounds, period_ms, zone, perfect, shrink, speed_up, hidden, label: label.into() };
+    let hold = |duration_ms, band, rise, fall, drift, label: &str| Stage::Hold { duration_ms, band, rise, fall, drift, label: label.into() };
+    let (title, stages) = match kind {
+        "herbalism" => ("Precision harvest", vec![timing(3, 1400, 0.24, 0.07, 0.15, 0.15, false, "Cut")]),
+        "scavenging" => ("Search", vec![timing(4, 1300, 0.16, 0.05, 0.0, 0.05, true, "Probe")]),
+        "salvaging" => ("Salvage", vec![timing(4, 1700, 0.2, 0.06, 0.05, 0.0, false, "Loosen")]),
+        "smithing" => ("Forge", vec![timing(5, 1100, 0.17, 0.05, 0.08, 0.12, false, "Strike")]),
+        "cooking" => ("Cooking", vec![hold(9000, 0.26, 0.55, 0.35, 0.6, "Heat")]),
+        "fishing" => ("Fishing", vec![hold(8000, 0.3, 0.7, 0.5, 1.0, "Tension")]),
+        "farming" => ("Farming", vec![timing(2, 1500, 0.26, 0.08, 0.1, 0.1, false, "Plant"), hold(5000, 0.32, 0.5, 0.3, 0.0, "Water"), timing(2, 1300, 0.22, 0.07, 0.1, 0.1, false, "Harvest")]),
+        _ => return None,
+    };
+    Some(Spec { kind: kind.into(), title: title.into(), seed, stages })
+}
+
+pub const KINDS: [&str; 7] = ["herbalism", "scavenging", "salvaging", "smithing", "cooking", "fishing", "farming"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Presses that land every round dead centre: replay the spec to find the moments.
+    fn perfect_presses(spec: &Spec) -> Vec<Vec<u32>> {
+        spec.stages
+            .iter()
+            .enumerate()
+            .map(|(i, st)| match st {
+                Stage::Timing { rounds, perfect, .. } => {
+                    let mut presses = Vec::new();
+                    let mut start = LEAD_IN_MS;
+                    for r in 0..*rounds as usize {
+                        let round = round_of(st, spec.seed, i, r, start).unwrap();
+                        // Search the round's first sweep for the instant the cursor is on the centre.
+                        let t = (0..round.timeout_ms()).find(|t| (round.cursor(*t as f32) - round.center).abs() <= perfect / 4.0).unwrap();
+                        presses.push(start + t);
+                        start += t + COOLDOWN_MS;
+                    }
+                    presses
+                }
+                Stage::Hold { .. } => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dead_centre_presses_are_perfect_and_no_presses_score_nothing() {
+        for kind in ["herbalism", "scavenging", "salvaging", "smithing"] {
+            let spec = preset(kind, 7).unwrap();
+            let o = simulate(&spec, &perfect_presses(&spec));
+            assert_eq!(o.score, 100, "{kind}");
+            assert!(o.perfect >= 3, "{kind}: {}", o.perfect);
+            assert_eq!(simulate(&spec, &[]).score, 0, "{kind}");
+        }
+    }
+
+    #[test]
+    fn presses_outside_the_zone_or_before_the_round_do_not_count() {
+        let spec = preset("herbalism", 3).unwrap();
+        // Before the lead-in ends nothing counts.
+        assert_eq!(simulate(&spec, &[vec![100, 200, 300]]).score, 0);
+        // Mashing: the first press of each round counts, wherever the cursor is.
+        let mash: Vec<u32> = (0..60).map(|i| 800 + i * 100).collect();
+        assert!(simulate(&spec, &[mash]).score < 100);
+    }
+
+    #[test]
+    fn holding_to_keep_the_band_beats_never_pressing() {
+        let spec = preset("cooking", 11).unwrap();
+        let idle = simulate(&spec, &[vec![]]).score;
+        // Pulse: hold 600 ms, release 600 ms, over and over.
+        let edges: Vec<u32> = (0..8).flat_map(|i| [i * 1200 + 400, i * 1200 + 1000]).collect();
+        let pulsed = simulate(&spec, &[edges]).score;
+        assert!(pulsed > idle, "{pulsed} vs {idle}");
+        let (level, _) = hold_at(&spec.stages[0], spec.seed, 0, &[], 0).unwrap();
+        assert!((level - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn farming_chains_its_stages_and_the_spec_survives_json() {
+        let spec = preset("farming", 5).unwrap();
+        assert_eq!(spec.stages.len(), 3);
+        let start = Start { id: 9, node: 20042, spec: spec.clone() };
+        let text = serde_json::to_string(&start).unwrap();
+        let back: Start = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, start);
+        assert_eq!(simulate(&spec, &[]).stages.len(), 3);
+        assert!(preset("juggling", 1).is_none());
+        assert!(KINDS.iter().all(|k| preset(k, 1).is_some()));
+    }
+
+    #[test]
+    fn the_same_seed_always_plays_the_same() {
+        let a = preset("smithing", 42).unwrap();
+        let b = preset("smithing", 42).unwrap();
+        assert_eq!(a, b);
+        let ra = round_of(&a.stages[0], 42, 0, 2, 0).unwrap();
+        let rb = round_of(&b.stages[0], 42, 0, 2, 0).unwrap();
+        assert_eq!(ra, rb);
+        assert_ne!(round_of(&a.stages[0], 43, 0, 2, 0).unwrap().center, ra.center);
+    }
+}
