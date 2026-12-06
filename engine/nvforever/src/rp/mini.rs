@@ -136,6 +136,12 @@ fn take(mut m: ResMut<RpMini>) {
         let Some((_, text)) = rp::decode_text(&item) else { continue };
         match serde_json::from_str::<Start>(&text) {
             Ok(s) => {
+                // A game that is only showing its result is over: the next one starts now (the
+                // server does not send another while one is being played).
+                if let Some((out, local)) = m.active.as_ref().and_then(|r| r.outcome.as_ref().map(|(o, _)| (o.clone(), r.local))) {
+                    m.last = Some((out, local));
+                    m.active = None;
+                }
                 if !m.start(s.id, s.node, s.spec, false) {
                     warn!("rp: minigame {} asked for while one is running", s.id);
                 }
