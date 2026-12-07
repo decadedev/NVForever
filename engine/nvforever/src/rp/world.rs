@@ -11,9 +11,16 @@
 //!   and may name a rubble base (`rb`): used up, the object is hidden and its rubble shown
 //!   in its place until it comes back. The server may scale it per yield left, so a
 //!   deposit shrinks as it is worked.
+//! - **Ground.** An object outdoors stands on the terrain: once its cell's land is loaded,
+//!   one floating more than [`FLOAT_MAX`] above it or
+//!   sunk more than [`SUNK_MAX`] into it is set down on it, and the correction is logged
+//!   ("rp: grounded") so the content's height can be fixed at its source.
 //! - **Blows.** A melee blow that lands on the world (`nvf_play::combat::WorldStruck`)
 //!   near an object with work is a strike too (`WORK` with `how: swing` and the weapon):
-//!   the swing, the impact dust and its sound are the game's own.
+//!   the swing, the impact dust and its sound are the game's own. E on a node worked by
+//!   swinging (Mine, Chop) swings the drawn tool (`nvf_play::combat::SwingRequest`), drawing
+//!   it first when it is put away, so the work is seen; with no melee weapon in hand it is a
+//!   plain strike.
 
 use crate::coop::Coop;
 use bevy::prelude::*;
@@ -30,6 +37,13 @@ use nvf_play::{Location, PlaySet};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
+
+/// How far above (a porch, a step), or into, the terrain an object may stand before it is set
+/// down on it.
+const FLOAT_MAX: f32 = 150.0;
+const SUNK_MAX: f32 = 60.0;
+/// How near the player an object must be for its land to be loaded (two cells).
+const GROUND_NEAR: f32 = 8192.0;
 
 /// How far the player reaches to work an object, game units.
 const REACH: f32 = 230.0;
@@ -65,6 +79,8 @@ pub struct Obj {
     pub board: bool,
     /// Player storage (`box`, or the verb "Open"): E opens the stash.
     pub storage: bool,
+    /// The base game's own reference this object works through (`ad`): nothing is placed.
+    pub adopt: Option<u32>,
 }
 
 /// What a service object opens instead of being struck.
@@ -111,6 +127,10 @@ pub struct RpWorld {
     /// crosshair.
     ring: Option<Ring>,
     last_strike: Option<Instant>,
+    /// The object E asked a swing for, until the melee system has answered.
+    swing_key: Option<u32>,
+    /// Objects checked against the terrain under them this run.
+    grounded: std::collections::HashSet<u32>,
     pub strikes_sent: u32,
     /// E on a service object: the window it asks for (taken by `super::ui`).
     pub asked: Option<Service>,
@@ -161,7 +181,8 @@ impl Plugin for RpWorldPlugin {
             .add_systems(Update, (take, place).chain().in_set(PlaySet::Sync))
             .add_systems(Update, (target, work).chain().in_set(PlaySet::Activation).after(nvf_play::activate::Targeting).before(nvf_play::activate::Activating))
             .add_systems(Update, (draw, draw_ring).in_set(PlaySet::Ui))
-            .add_systems(Update, blows.in_set(PlaySet::Sync));
+            .add_systems(Update, blows.in_set(PlaySet::Sync))
+            .add_systems(Update, ground.in_set(PlaySet::Sync).after(place));
     }
 }
 
@@ -187,6 +208,7 @@ fn parse_obj(v: &Value) -> Option<Obj> {
         shop: v.get("shop").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
         board: v.get("bd").and_then(Value::as_bool).unwrap_or(false) || v.get("v").and_then(Value::as_str) == Some("Read"),
         storage: v.get("box").and_then(Value::as_bool).unwrap_or(false) || v.get("v").and_then(Value::as_str) == Some("Open"),
+        adopt: u("ad"),
     })
 }
 
@@ -334,6 +356,18 @@ fn place(mut w: ResMut<RpWorld>, loc: Option<Res<Location>>, mut sim: Option<Res
     }
     let player_cell = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.cell);
     for o in here {
+        // The game's own plant is the node: taken as it stands once it is in the world.
+        if let Some(r) = o.adopt {
+            if sim.refs.get(FormId(r)).is_some() || sim.world.peek(FormId(r)).is_some() {
+                info!("rp: object {} ({}) is the game's own {r:08X}", o.key, o.name);
+                w.placed.insert(o.key, r);
+                w.by_ref.insert(r, o.key);
+                if o.state == 1 {
+                    w.pending_show.push(o.key);
+                }
+            }
+            continue;
+        }
         let cell = match o.interior {
             Some(i) => Some(FormId(i)),
             None => player_cell.map(|c| sim.world.placed.exterior_cell_at(c, o.pos).unwrap_or(c)),
@@ -362,6 +396,42 @@ fn place(mut w: ResMut<RpWorld>, loc: Option<Res<Location>>, mut sim: Option<Res
     }
 }
 
+/// Objects outdoors set down on the terrain under them, once it is loaded.
+fn ground(mut w: ResMut<RpWorld>, mut phys: Option<ResMut<nvf_play::phys::PhysState>>, mut script: Option<ResMut<ScriptState>>, player: Option<Res<Player>>) {
+    let (Some(p), Some(st), Some(me)) = (phys.as_deref_mut(), script.as_deref_mut(), player.as_deref()) else { return };
+    // Only objects near the player, whose land is loaded: one far off would keep its turn
+    // (and others' after it) for as long as its land is not there.
+    let near = |o: &[f32; 3]| (o[0] - me.feet[0]).powi(2) + (o[1] - me.feet[1]).powi(2) < GROUND_NEAR * GROUND_NEAR;
+    let todo: Vec<(u32, u32, [f32; 3])> = w
+        .placed
+        .iter()
+        .filter(|(k, r)| **r != 0 && !w.grounded.contains(*k))
+        .filter_map(|(k, r)| w.objs.get(k).map(|o| (*k, *r, o)))
+        .filter(|(_, _, o)| o.interior.is_none() && o.adopt.is_none() && near(&o.pos))
+        .map(|(k, r, o)| (k, r, o.pos))
+        .take(16)
+        .collect();
+    let mut only_land = fnv_phys::Filter { no_dynamic: true, no_actors: true, ..Default::default() };
+    for layer in 0..=63u8 {
+        only_land.exclude_layers.insert(layer);
+    }
+    for (key, reference, pos) in todo {
+        let Some(hit) = p.ray([pos[0], pos[1], pos[2] + 20000.0], [0.0, 0.0, -1.0], 60000.0, only_land.clone()) else { continue };
+        if !matches!(hit.owner, fnv_phys::Owner::Terrain { .. }) {
+            continue;
+        }
+        w.grounded.insert(key);
+        let land = hit.point[2];
+        if pos[2] - land > FLOAT_MAX || land - pos[2] > SUNK_MAX {
+            info!("rp: grounded object {key} at ({:.0}, {:.0}): z {:.0} -> {land:.0}", pos[0], pos[1], pos[2]);
+            run(st, Some(reference), format!("SetPos z {land}"));
+            if let Some(o) = w.objs.get_mut(&key) {
+                o.pos[2] = land;
+            }
+        }
+    }
+}
+
 /// Distance along the ray (eye, unit dir) to the point nearest `at`, when it passes within `radius`.
 fn ray_near(eye: [f32; 3], dir: [f32; 3], at: [f32; 3], radius: f32, reach: f32) -> Option<f32> {
     let rel = [at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]];
@@ -374,7 +444,12 @@ fn ray_near(eye: [f32; 3], dir: [f32; 3], at: [f32; 3], radius: f32, reach: f32)
 }
 
 /// The crosshair on an object with work: it takes the world's target.
-fn target(w: Res<RpWorld>, player: Option<Res<Player>>, control: Res<nvf_play::control::PlayerControl>, mut phys: Option<ResMut<nvf_play::phys::PhysState>>, sim: Option<Res<SimState>>, mut found: ResMut<Target>) {
+fn target(w: Res<RpWorld>, player: Option<Res<Player>>, control: Res<nvf_play::control::PlayerControl>, mut phys: Option<ResMut<nvf_play::phys::PhysState>>, sim: Option<Res<SimState>>, mut found: ResMut<Target>, mini: Option<Res<super::mini::RpMini>>) {
+    // At a minigame nothing is offered: no prompt, and E is its own.
+    if mini.as_deref().is_some_and(|m| m.busy()) {
+        found.0 = None;
+        return;
+    }
     let (Some(player), Some(sim)) = (player, sim) else { return };
     if w.placed.is_empty() {
         return;
@@ -412,9 +487,26 @@ fn target(w: Res<RpWorld>, player: Option<Res<Player>>, control: Res<nvf_play::c
     }
 }
 
+/// Verbs of work done by swinging a tool at the object.
+const SWUNG: [&str; 2] = ["Mine", "Chop"];
+
 /// E on an object with work: one strike, sent to the server; on a service (a merchant, a
 /// work station, a job board, storage) its window instead.
-fn work(mut w: ResMut<RpWorld>, found: Res<Target>, input: ControlInput, coop: Option<Res<Coop>>) {
+fn work(
+    mut w: ResMut<RpWorld>,
+    found: Res<Target>,
+    input: ControlInput,
+    coop: Option<Res<Coop>>,
+    (mut control, mut swing): (Option<ResMut<nvf_play::control::PlayerControl>>, Option<ResMut<nvf_play::combat::SwingRequest>>),
+) {
+    // The swing asked for last frame: the blow does the work; untaken (no melee weapon
+    // in hand), a plain strike.
+    if let Some(key) = w.swing_key.filter(|_| swing.as_deref().is_none_or(|s| !s.asked)) {
+        w.swing_key = None;
+        if !swing.as_deref().is_some_and(|s| s.taken) {
+            send_work(&mut w, coop.as_deref(), key);
+        }
+    }
     let Some(t) = found.0.as_ref().filter(|t| matches!(t.action, Action::Work { .. })) else { return };
     if !input.just_pressed(Control::Activate) {
         return;
@@ -425,7 +517,17 @@ fn work(mut w: ResMut<RpWorld>, found: Res<Target>, input: ControlInput, coop: O
         w.asked = Some(s);
         return;
     }
-    if w.last_strike.is_some_and(|s| s.elapsed() < STRIKE_GAP) {
+    if w.last_strike.is_some_and(|s| s.elapsed() < STRIKE_GAP) || w.swing_key.is_some() {
+        return;
+    }
+    let swung = w.objs.get(&key).and_then(|o| o.verb.as_deref()).is_some_and(|v| SWUNG.contains(&v));
+    if let (true, Some(c), Some(s)) = (swung, control.as_deref_mut(), swing.as_deref_mut()) {
+        if !c.weapon_out {
+            c.weapon_out = true;
+            return;
+        }
+        s.asked = true;
+        w.swing_key = Some(key);
         return;
     }
     send_work(&mut w, coop.as_deref(), key);

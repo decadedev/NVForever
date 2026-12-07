@@ -557,6 +557,24 @@ pub struct WorldStruck {
     pub weapon: FormId,
 }
 
+/// How much further than the weapon's reach a melee blow strikes the world (never an
+/// actor) [design: a game mode whose struck objects stand inside their own collision, such
+/// as a roleplay server's deposits, which the player's capsule keeps just out of reach].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorldReach(pub f32);
+
+/// A swing a game mode asks for, taken by the melee system as one tap of Use [design: a
+/// roleplay server's E on a deposit plays the drawn tool's own blow]. The mode sets `asked`;
+/// the melee system clears it each frame and sets `taken` when a melee weapon swung for it.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwingRequest {
+    pub asked: bool,
+    pub taken: bool,
+}
+
+/// The melee system's tweaks, world-blow messages, world reach and a game mode's swing.
+type BlowRules<'w> = (Option<Res<'w, crate::tweaks::TweakSettings>>, Option<ResMut<'w, Messages<WorldStruck>>>, Option<Res<'w, WorldReach>>, Option<ResMut<'w, SwingRequest>>);
+
 /// An explosion went off: its EXPL and where.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct ExplosionFx {
@@ -2213,6 +2231,8 @@ impl Plugin for CombatPlugin {
             .add_message::<ShotFired>()
             .add_message::<ImpactFx>()
             .add_message::<WorldStruck>()
+            .init_resource::<WorldReach>()
+            .init_resource::<SwingRequest>()
             .add_message::<CasingFx>()
             .add_message::<ExplosionFx>()
             .init_resource::<HitFeedback>()
@@ -5347,13 +5367,17 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, mut loops): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, MessageWriter<LoopSound>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    (tweaks, mut world_struck): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<Messages<WorldStruck>>>),
+    (tweaks, mut world_struck, world_reach, mut request): BlowRules,
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
     let c = &mut *c;
     // VATS mode's swing due now: one tap of Use (vats-mode.md §16.2).
     let vats_tap = vats.as_deref_mut().is_some_and(|v| v.take_swing());
+    let asked = request.as_deref_mut().is_some_and(|r| {
+        r.taken = false;
+        std::mem::take(&mut r.asked)
+    });
     let was_held = std::mem::take(&mut anim.attack_held);
     let Some(id) = c.weapon.filter(|_| c.melee) else {
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
@@ -5398,7 +5422,10 @@ fn melee(
     // Block is enabled (`instant_power`, docs/design/tweaks.md; #3753).
     let blocking = control.aiming && !vats_tap;
     let instant_power = blocking && tweaks.as_ref().is_some_and(|t| t.power_attack_if_blocking);
-    let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power, automatic: w.automatic.then(|| automatic_blow_interval(&w)) };
+    if let Some(r) = request.as_deref_mut().filter(|_| asked) {
+        r.taken = true;
+    }
+    let input = MeleeInput { trigger: (control.trigger || vats_tap || asked) && !broken_in_hand(&sim, id), dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power, automatic: w.automatic.then(|| automatic_blow_interval(&w)) };
     let mut strike = None;
     for e in c.swings.tick(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback)) {
         match e {
@@ -5538,7 +5565,7 @@ fn melee(
                 }
                 if hits.is_empty() {
                     let ahead = world.ray(eye, vec::add(eye, vec::scale(player.look_dir(), 400.0)), &[]);
-                    struck_world = ahead.clone().filter(|h| h.actor.is_none() && h.distance <= reach);
+                    struck_world = ahead.clone().filter(|h| h.actor.is_none() && h.distance <= reach + world_reach.as_deref().map_or(0.0, |r| r.0));
                     if let (Some(h), Some(out)) = (struck_world.as_ref(), world_struck.as_deref_mut()) {
                         out.write(WorldStruck { point: h.point, normal: h.normal, reference: h.object.map(|o| o as u32), weapon: id });
                     }

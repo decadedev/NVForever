@@ -7,6 +7,9 @@
 //!   scavenger's probes of hidden spots).
 //! - **Hold**: holding raises a level, letting go lets it fall, and the player keeps it in a band
 //!   that may drift (cooking's heat, a fish's tension, watering a crop).
+//! - **Pick**: a patch of plants is drawn in a panel and the player picks with the pointer what
+//!   ripens, while it is ripe; plants ripen one after another and wilt if left, unripe ones bruise
+//!   and thorned ones cut (foraging's harvest).
 //!
 //! The server sends a [`Start`] (`MINI` 0x8C), the game plays it locally in real time (the world
 //! and the other players keep going), then sends [`Done`] with only the player's *inputs*: the
@@ -55,6 +58,125 @@ pub enum Stage {
         #[serde(default)]
         label: String,
     },
+    /// Pick the ripe plants of a patch with the pointer while they are ripe.
+    Pick {
+        duration_ms: u32,
+        /// Plants in the patch; how many ripen during the stage; how many are thorned.
+        plants: u8,
+        ripe: u8,
+        #[serde(default)]
+        thorns: u8,
+        /// How long a plant stays ripe before it wilts.
+        window_ms: u32,
+        #[serde(default)]
+        label: String,
+    },
+}
+
+/// One plant of a pick stage: where it grows in the patch (fractions of its width and height),
+/// when it ripens (None: it never does) and whether it is thorned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plant {
+    pub at: [f32; 2],
+    pub ripe_ms: Option<u32>,
+    pub thorn: bool,
+}
+
+/// What a plant looks like at an instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Growth {
+    Growing,
+    /// Ripe, with this many ms left before it wilts.
+    Ripe(u32),
+    Wilted,
+    Thorned,
+}
+
+impl Plant {
+    pub fn growth(&self, t_ms: u32, window_ms: u32) -> Growth {
+        match self.ripe_ms {
+            _ if self.thorn => Growth::Thorned,
+            Some(r) if t_ms >= r && t_ms < r + window_ms => Growth::Ripe(r + window_ms - t_ms),
+            Some(r) if t_ms >= r + window_ms => Growth::Wilted,
+            _ => Growth::Growing,
+        }
+    }
+}
+
+/// The patch of a pick stage, from the seed.
+pub fn patch(stage: &Stage, seed: u32, stage_no: usize) -> Vec<Plant> {
+    let Stage::Pick { duration_ms, plants, ripe, thorns, window_ms, .. } = stage else { return Vec::new() };
+    let n = usize::from(*plants).max(1);
+    let cols = ((n as f32 * 1.6).sqrt().ceil() as usize).max(1);
+    let rows = n.div_ceil(cols);
+    let s = stage_no as u32;
+    // The roles go to plants in an order the seed shuffles: thorned first, then the ripening.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|a, b| unit(seed, s, 300 + *a as u32).total_cmp(&unit(seed, s, 300 + *b as u32)));
+    let thorns = usize::from(*thorns).min(n);
+    let ripe = usize::from(*ripe).min(n - thorns);
+    let span = duration_ms.saturating_sub(LEAD_IN_MS + window_ms).max(1);
+    let mut out: Vec<Plant> = (0..n)
+        .map(|i| {
+            let (c, r) = (i % cols, i / cols);
+            let jx = unit(seed, s, 100 + i as u32) - 0.5;
+            let jy = unit(seed, s, 200 + i as u32) - 0.5;
+            let at = [(c as f32 + 0.5 + jx * 0.5) / cols as f32, (r as f32 + 0.5 + jy * 0.5) / rows as f32];
+            Plant { at, ripe_ms: None, thorn: false }
+        })
+        .collect();
+    for (k, &i) in order.iter().enumerate() {
+        if k < thorns {
+            out[i].thorn = true;
+        } else if k < thorns + ripe {
+            let j = (k - thorns) as f32;
+            let jitter = (unit(seed, s, 400 + i as u32) - 0.5) * 0.6;
+            let frac = ((j + 0.5 + jitter) / ripe as f32).clamp(0.0, 1.0);
+            out[i].ripe_ms = Some(LEAD_IN_MS + (span as f32 * frac) as u32);
+        }
+    }
+    out
+}
+
+/// How one pick went: a ripe plant picked early in its window is a perfect pick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picked {
+    pub plant: usize,
+    pub at_ms: u32,
+    /// 1 a clean pick (0.7 late in the window), -0.5 bruised unripe, -0.25 wilted, -1 thorns.
+    pub score: f32,
+    pub perfect: bool,
+}
+
+/// A pick stage replayed from its inputs (`[t, plant, t, plant, ...]`): each pick that counts,
+/// in order. A plant is picked once; picks after the stage's end or of no plant do not count.
+pub fn picks(stage: &Stage, seed: u32, stage_no: usize, inputs: &[u32]) -> Vec<Picked> {
+    let Stage::Pick { duration_ms, window_ms, .. } = stage else { return Vec::new() };
+    let field = patch(stage, seed, stage_no);
+    let mut out: Vec<Picked> = Vec::new();
+    for pair in inputs.chunks_exact(2) {
+        let (t, i) = (pair[0], pair[1] as usize);
+        if t >= *duration_ms || i >= field.len() || out.iter().any(|p| p.plant == i) {
+            continue;
+        }
+        let (score, perfect) = match field[i].growth(t, *window_ms) {
+            Growth::Ripe(left) if left * 10 >= window_ms * 4 => (1.0, left * 10 >= window_ms * 6),
+            Growth::Ripe(_) => (0.7, false),
+            Growth::Growing => (-0.5, false),
+            Growth::Wilted => (-0.25, false),
+            Growth::Thorned => (-1.0, false),
+        };
+        out.push(Picked { plant: i, at_ms: t, score, perfect });
+    }
+    out
+}
+
+fn pick_score(stage: &Stage, seed: u32, stage_no: usize, inputs: &[u32]) -> (f32, u8) {
+    let Stage::Pick { ripe, plants, thorns, .. } = stage else { return (0.0, 0) };
+    let ripe = (*ripe).min(plants.saturating_sub(*thorns)).max(1);
+    let done = picks(stage, seed, stage_no, inputs);
+    let sum: f32 = done.iter().map(|p| p.score).sum();
+    ((sum / f32::from(ripe)).clamp(0.0, 1.0), done.iter().filter(|p| p.perfect).count() as u8)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -234,7 +356,7 @@ fn hold_score(stage: &Stage, seed: u32, stage_no: usize, edges: &[u32]) -> f32 {
 /// Total length of a stage if played to the end, ms (a timing stage's is the worst case).
 pub fn stage_len_ms(stage: &Stage, seed: u32, stage_no: usize) -> u32 {
     match stage {
-        Stage::Hold { duration_ms, .. } => *duration_ms,
+        Stage::Hold { duration_ms, .. } | Stage::Pick { duration_ms, .. } => *duration_ms,
         Stage::Timing { rounds, .. } => {
             let mut t = LEAD_IN_MS;
             for r in 0..*rounds as usize {
@@ -260,6 +382,11 @@ pub fn simulate(spec: &Spec, inputs: &[Vec<u32>]) -> Outcome {
                 done.iter().map(|(_, s)| s.score).sum::<f32>() / f32::from((*rounds).max(1))
             }
             Stage::Hold { .. } => hold_score(stage, spec.seed, i, mine),
+            Stage::Pick { .. } => {
+                let (share, perfect) = pick_score(stage, spec.seed, i, mine);
+                out.perfect = out.perfect.saturating_add(perfect);
+                share
+            }
         };
         out.stages.push((share * 100.0).round() as u8);
         total += share;
@@ -275,6 +402,7 @@ pub fn preset(kind: &str, seed: u32) -> Option<Spec> {
     let hold = |duration_ms, band, rise, fall, drift, label: &str| Stage::Hold { duration_ms, band, rise, fall, drift, label: label.into() };
     let (title, stages) = match kind {
         "herbalism" => ("Precision harvest", vec![timing(3, 1400, 0.24, 0.07, 0.15, 0.15, false, "Cut")]),
+        "harvest" => ("Harvest", vec![Stage::Pick { duration_ms: 10_000, plants: 12, ripe: 5, thorns: 3, window_ms: 2000, label: "Pick what is ripe".into() }]),
         "scavenging" => ("Search", vec![timing(4, 1300, 0.16, 0.05, 0.0, 0.05, true, "Probe")]),
         "salvaging" => ("Salvage", vec![timing(4, 1700, 0.2, 0.06, 0.05, 0.0, false, "Loosen")]),
         "smithing" => ("Forge", vec![timing(5, 1100, 0.17, 0.05, 0.08, 0.12, false, "Strike")]),
@@ -286,7 +414,7 @@ pub fn preset(kind: &str, seed: u32) -> Option<Spec> {
     Some(Spec { kind: kind.into(), title: title.into(), seed, stages })
 }
 
-pub const KINDS: [&str; 7] = ["herbalism", "scavenging", "salvaging", "smithing", "cooking", "fishing", "farming"];
+pub const KINDS: [&str; 8] = ["herbalism", "harvest", "scavenging", "salvaging", "smithing", "cooking", "fishing", "farming"];
 
 #[cfg(test)]
 mod tests {
@@ -310,9 +438,37 @@ mod tests {
                     }
                     presses
                 }
+                // Each ripe plant the moment it ripens.
+                Stage::Pick { .. } => {
+                    let mut field: Vec<(u32, usize)> = patch(st, spec.seed, i).iter().enumerate().filter_map(|(n, p)| p.ripe_ms.map(|r| (r, n))).collect();
+                    field.sort();
+                    field.into_iter().flat_map(|(r, n)| [r, n as u32]).collect()
+                }
                 Stage::Hold { .. } => Vec::new(),
             })
             .collect()
+    }
+
+    #[test]
+    fn picking_ripe_plants_scores_and_thorns_and_unripe_cost() {
+        let spec = preset("harvest", 9).unwrap();
+        let st = &spec.stages[0];
+        let field = patch(st, 9, 0);
+        assert_eq!(field.len(), 12);
+        assert_eq!(field.iter().filter(|p| p.thorn).count(), 3);
+        assert_eq!(field.iter().filter(|p| p.ripe_ms.is_some()).count(), 5);
+        assert!(field.iter().all(|p| (0.0..=1.0).contains(&p.at[0]) && (0.0..=1.0).contains(&p.at[1])));
+        let clean = perfect_presses(&spec);
+        let o = simulate(&spec, &clean);
+        assert_eq!((o.score, o.perfect), (100, 5));
+        // The thorned plants instead: nothing.
+        let thorny: Vec<u32> = field.iter().enumerate().filter(|(_, p)| p.thorn).flat_map(|(i, _)| [800, i as u32]).collect();
+        assert_eq!(simulate(&spec, &[thorny]).score, 0);
+        // Picking one plant twice counts once; picks after the end count for nothing.
+        let mut twice = clean[0].clone();
+        twice.extend_from_slice(&clean[0][..2]);
+        assert_eq!(simulate(&spec, &[twice]).score, 100);
+        assert_eq!(simulate(&spec, &[vec![20_000, 0]]).score, 0);
     }
 
     #[test]

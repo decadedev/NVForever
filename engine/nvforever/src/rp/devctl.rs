@@ -359,13 +359,16 @@ fn serve(
             json!({ "id": id, "ok": ok })
         }
         // `mini`: {"kind": "herbalism", "seed": 7} starts a preset here; {"press": true|false} presses
-        // or lets go of E for it; no arguments reports.
+        // or lets go of E for it, {"pick": n} picks plant n; no arguments reports.
         "mini" => match mini.as_deref_mut() {
             Some(m) => match args.get("kind").and_then(Value::as_str).map(|k| m.dev_start(k, args.get("seed").and_then(Value::as_u64).unwrap_or(1) as u32)) {
                 Some(Err(e)) => json!({ "id": id, "ok": false, "error": e }),
                 _ => {
                     if let Some(p) = args.get("press").and_then(Value::as_bool) {
                         m.injected.push(p);
+                    }
+                    if let Some(n) = args.get("pick").and_then(Value::as_u64) {
+                        m.injected_picks.push(n as usize);
                     }
                     json!({ "id": id, "ok": true, "mini": m.report() })
                 }

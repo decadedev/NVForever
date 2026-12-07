@@ -216,8 +216,9 @@ impl Prompt {
         }
         // An Activation Prompt (XATO) of the reference, else of its activator base, in
         // place of the action word; not over a lock or an inaccessible door
-        // (docs/spec-notes/cells-refs.md §3) [hypothesis: which states it replaces].
-        if !matches!(t.action, Action::Locked { .. } | Action::UsePassword | Action::Unlock | Action::Name | Action::Hostile | Action::Inaccessible | Action::Revive { .. } | Action::Player) {
+        // (docs/spec-notes/cells-refs.md §3) [hypothesis: which states it replaces]; not over a
+        // game server's work, whose verb is the server's [design].
+        if !matches!(t.action, Action::Locked { .. } | Action::UsePassword | Action::Unlock | Action::Name | Action::Hostile | Action::Inaccessible | Action::Revive { .. } | Action::Player | Action::Work { .. }) {
             if let Some(p) = activation_prompt(sim, t.form_id) {
                 action = p;
             }

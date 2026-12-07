@@ -3376,7 +3376,7 @@ fn open(
     mut next: ResMut<NextState<PlayState>>,
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
-    photo: Option<Res<crate::photo_mode::PhotoMode>>,
+    (photo, held): (Option<Res<crate::photo_mode::PhotoMode>>, Option<Res<crate::bindings::TextFieldOpen>>),
 ) {
     let keys = keys.snapshot();
     let by_aid = fire(&mut aid.open, time.elapsed_secs());
@@ -3404,7 +3404,9 @@ fn open(
     }
     // Esc closes the weapon wheel (`crate::weapon_wheel`), not the game, and photo mode
     // (`crate::photo_mode`).
-    if (wheel.is_some_and(|w| w.holds_input()) || photo.is_some_and(|p| p.on)) && !by_aid && by_script.is_none() {
+    // Nor while something else holds the keyboard (a text field, a game server's window or
+    // minigame: `TextFieldOpen`), whose own Esc closes it.
+    if (wheel.is_some_and(|w| w.holds_input()) || photo.is_some_and(|p| p.on) || held.is_some_and(|h| h.0)) && !by_aid && by_script.is_none() {
         return;
     }
     if by_aid {

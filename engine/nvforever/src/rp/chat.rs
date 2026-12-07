@@ -240,13 +240,22 @@ fn keys(
 }
 
 /// What a roleplay server turns off: waiting, the inventory without a Pip-Boy, fast travel.
-type SharedRules<'w> = (Option<ResMut<'w, nvf_play::wait::WaitDisabled>>, Option<ResMut<'w, nvf_play::pipboy::NeedsPipBoy>>, Option<ResMut<'w, nvf_play::pipboy::data::travel::FastTravelOff>>);
+type SharedRules<'w> = (
+    Option<ResMut<'w, nvf_play::wait::WaitDisabled>>,
+    Option<ResMut<'w, nvf_play::pipboy::NeedsPipBoy>>,
+    Option<ResMut<'w, nvf_play::pipboy::data::travel::FastTravelOff>>,
+    Option<ResMut<'w, nvf_play::combat::WorldReach>>,
+);
+
+/// How much further a melee blow reaches a deposit or log than the weapon's reach: the
+/// player's capsule stops short of a boulder's face (`super::world`, Blows).
+const WORK_REACH: f32 = 60.0;
 
 /// On a roleplay server: no waiting or fast travel, and Auto Move stops when a weapon is drawn or the
 /// player is downed.
 fn shared_time(
     coop: Option<Res<Coop>>,
-    (wait, needs, travel): SharedRules,
+    (wait, needs, travel, reach): SharedRules,
     control: Option<ResMut<nvf_play::control::PlayerControl>>,
     downed: Option<Res<nvf_play::coop_downed::DownedScreen>>,
     mut drawn: Local<bool>,
@@ -262,6 +271,9 @@ fn shared_time(
     }
     if let Some(mut n) = needs {
         n.set_if_neq(nvf_play::pipboy::NeedsPipBoy(rp));
+    }
+    if let Some(mut r) = reach {
+        r.set_if_neq(nvf_play::combat::WorldReach(if rp { WORK_REACH } else { 0.0 }));
     }
     let Some(mut c) = control else { return };
     let draws = c.weapon_out && !*drawn;
