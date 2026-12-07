@@ -139,7 +139,8 @@ pub(crate) fn draw(
                 if let Hit::Row(i) = h {
                     if let Some(row) = w.rows.get(i).filter(|row| row.item_icon.is_some()) {
                         pieces.extend(kit::item_tooltip(&m, row, p, screen).1);
-                    } else if let Some(tip) = kit::tip_for(&w, &laid, &m, h) {
+                    } else if let Some(tip) = kit::tip_for(&w, &laid, &m, h)
+                        .filter(|_| w.workspace.is_none() || laid.frame.w < 920.0) {
                         pieces.extend(kit::tooltip(&m, &tip, p, screen).1);
                     }
                 } else if let Some(tip) = kit::tip_for(&w, &laid, &m, h) {

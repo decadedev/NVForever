@@ -158,6 +158,10 @@ pub enum Hit {
     More,
     /// The field being typed into.
     Field,
+    Search,
+    ClearSearch,
+    Sort,
+    Availability,
     /// The window's backing anywhere else: the click stays with the window.
     Backing,
 }
@@ -346,6 +350,20 @@ pub struct Window {
     pub at: Option<(f32, f32)>,
     /// A field being typed into, drawn in the status line's place.
     pub field: Option<Field>,
+    pub workspace: Option<Workspace>,
+}
+
+/// Controls and inspector shared by the service windows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Workspace {
+    pub artwork: &'static str,
+    pub column: &'static str,
+    pub value_column: &'static str,
+    pub query: String,
+    pub searching: bool,
+    pub by_name: bool,
+    pub available: Option<bool>,
+    pub total: usize,
 }
 
 /// Words being typed in a window (a new character's name).
@@ -451,8 +469,10 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
     let has_tabs = w.tabs.len() > 1;
     let list_h = row_h * page as f32;
     let foot = if w.buttons.is_empty() && w.quantity.is_none() { 0.0 } else { BUTTONS + PAD };
-    let height = TITLE + if has_tabs { TABS } else { 0.0 } + PAD + list_h + PAD / 2.0 + STATUS + foot + PAD / 2.0;
-    let width = WIDTH.min(screen.0 - 2.0 * PAD).max(200.0);
+    let toolbar = if w.workspace.is_some() { 76.0 } else { 0.0 };
+    let height = TITLE + if has_tabs { TABS } else { 0.0 } + PAD + toolbar + list_h + PAD / 2.0 + STATUS + foot + PAD / 2.0;
+    let width = if w.workspace.is_some() { 1320.0 } else { WIDTH };
+    let width = width.min(screen.0 - 2.0 * PAD).max(200.0);
     let (x, y) = match w.at {
         Some((x, y)) => (x.clamp(0.0, (screen.0 - width).max(0.0)), y.clamp(0.0, (screen.1 - height).max(0.0))),
         None => (((screen.0 - width) / 2.0).max(0.0), ((screen.1 - height) / 2.0).max(0.0)),
@@ -503,11 +523,49 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
     }
     top += PAD;
 
+    let pane = if w.workspace.is_some() && width >= 920.0 { (width * 0.35).min(440.0) } else { 0.0 };
+    let list_width = width - 2.0 * PAD - pane;
+    if let Some(workspace) = &w.workspace {
+        let controls = [
+            (Hit::ClearSearch, "Clear", 74.0, !workspace.query.is_empty()),
+            (Hit::Sort, if workspace.by_name { "Name" } else { "Default" }, 94.0, workspace.by_name),
+            (Hit::Availability, if workspace.available == Some(true) { "Craftable" } else { "All recipes" }, 126.0, workspace.available == Some(true)),
+        ];
+        let mut right = x + PAD + list_width;
+        if list_width >= 470.0 {
+            for (hit, label, width, active) in controls {
+                if hit == Hit::Availability && workspace.available.is_none() { continue }
+                right -= width;
+                let rect = Rect::new(right, top, width, 35.0);
+                field_piece(&mut l, m, rect, hit, label, active || lit(hit));
+                right -= 6.0;
+            }
+        }
+        let search = Rect::new(x + PAD, top, right - (x + PAD), 35.0);
+        let label = if workspace.searching {
+            format!("{}_", workspace.query)
+        } else if workspace.query.is_empty() {
+            "Search".into()
+        } else {
+            workspace.query.clone()
+        };
+        field_piece(&mut l, m, search, Hit::Search, &label, workspace.searching || lit(Hit::Search));
+        l.pieces.push(Piece::Text { text: workspace.column.into(), x: search.x + 4.0, top: top + 44.0, face: FaceKind::Small, ink: Ink::Text });
+        let label = format!("{}    {}/{}", workspace.value_column, w.rows.len(), workspace.total);
+        let label_w = m.width(FaceKind::Small, &label);
+        l.pieces.push(Piece::Text { text: label, x: x + PAD + list_width - label_w - 4.0, top: top + 44.0, face: FaceKind::Small, ink: Ink::Text });
+        top += toolbar;
+        if pane > 0.0 {
+            let inspector = Rect::new(x + PAD + list_width + 12.0, top - toolbar, pane - 12.0, list_h + toolbar);
+            detail_pane(&mut l, m, inspector, workspace, w.list.selected.and_then(|i| w.rows.get(i)));
+        }
+    }
+
     // The list, with a scroll bar when it holds more than a page.
     let len = w.rows.len();
     let scroll = w.list.scroll.min(len.saturating_sub(page));
     let needs_bar = len > page;
-    let list = Rect::new(x + PAD, top, width - 2.0 * PAD - if needs_bar { SCROLL + 6.0 } else { 0.0 }, list_h);
+    let list = Rect::new(x + PAD, top, list_width - if needs_bar { SCROLL + 6.0 } else { 0.0 }, list_h);
     if let Some(b) = w.busy {
         let track = Rect::new(list.x, list.y - BAR - 2.0, list.w, BAR);
         l.pieces.push(Piece::Fill { rect: track, ink: Ink::Track });
@@ -527,6 +585,9 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
         let hovered = lit(Hit::Row(i));
         if selected {
             l.pieces.push(Piece::Fill { rect: r, ink: Ink::Highlight });
+            if w.workspace.is_some() {
+                l.pieces.push(Piece::Fill { rect: Rect::new(r.x, r.y, LINE * 2.0, r.h), ink: Ink::Text });
+            }
         } else if hovered {
             l.pieces.push(Piece::Frame { rect: r, ink: Ink::Highlight, line: LINE });
         }
@@ -690,6 +751,76 @@ pub fn tooltip(m: &dyn Measure, text: &str, p: (f32, f32), screen: (f32, f32)) -
     (r, pieces)
 }
 
+fn field_piece(l: &mut Laid, m: &dyn Measure, rect: Rect, hit: Hit, label: &str, active: bool) {
+    l.pieces.push(Piece::Fill { rect, ink: if active { Ink::Highlight } else { Ink::Track } });
+    l.pieces.push(Piece::Frame { rect, ink: Ink::Frame, line: 1.0 });
+    l.pieces.push(Piece::Text {
+        text: fit(m, FaceKind::Small, label, rect.w - 12.0), x: rect.x + 6.0,
+        top: rect.y + (rect.h - m.line(FaceKind::Small)) / 2.0,
+        face: FaceKind::Small, ink: Ink::Text,
+    });
+    l.hits.push((rect, hit));
+}
+
+fn detail_pane(l: &mut Laid, m: &dyn Measure, rect: Rect, workspace: &Workspace, row: Option<&Row>) {
+    l.pieces.push(Piece::Frame { rect, ink: Ink::Frame, line: 1.0 });
+    let x = rect.x + 10.0;
+    let width = rect.w - 20.0;
+    let art_h = width / 3.0;
+    l.pieces.push(Piece::Image {
+        key: workspace.artwork.into(), rect: Rect::new(x, rect.y + 10.0, width, art_h),
+    });
+    let mut top = rect.y + art_h + 22.0;
+    let Some(row) = row else {
+        l.pieces.push(Piece::Text { text: "Select a row".into(), x, top, face: FaceKind::Entry, ink: Ink::Text });
+        return;
+    };
+    let icon_width = if let Some(key) = row.item_icon {
+        l.pieces.push(Piece::Image { key: key.into(), rect: Rect::new(x, top, 52.0, 52.0) });
+        62.0_f32
+    } else { 0.0 };
+    l.pieces.push(Piece::Text {
+        text: fit(m, FaceKind::Entry, &row.text, width - icon_width), x: x + icon_width,
+        top, face: FaceKind::Entry, ink: rarity_ink(row.rarity),
+    });
+    top += m.line(FaceKind::Entry) + 4.0;
+    if !row.right.is_empty() {
+        l.pieces.push(Piece::Text {
+            text: fit(m, FaceKind::Small, &row.right, width - icon_width), x: x + icon_width,
+            top, face: FaceKind::Small, ink: Ink::Text,
+        });
+        top += m.line(FaceKind::Small);
+    }
+    top = top.max(rect.y + art_h + 22.0 + if icon_width > 0.0 { 52.0 } else { 0.0 }) + 12.0;
+    if let Some(progress) = row.progress {
+        let progress = progress.clamp(0.0, 1.0);
+        let slot = width / 12.0;
+        for i in 0..12 {
+            let span = slot - 3.0;
+            let sx = x + slot * i as f32;
+            l.pieces.push(Piece::Fill { rect: Rect::new(sx, top, span, 8.0), ink: Ink::Track });
+            let fill = (progress * 12.0 - i as f32).clamp(0.0, 1.0);
+            if fill > 0.0 {
+                l.pieces.push(Piece::Fill { rect: Rect::new(sx, top, span * fill, 8.0), ink: Ink::Text });
+            }
+        }
+        top += 22.0;
+    }
+    let attrs = row.item_attributes.join("\n");
+    let mut details = vec![row.description.as_deref().unwrap_or(""), row.tip.as_str(), attrs.as_str()];
+    details.retain(|part| !part.is_empty());
+    let line_height = m.line(FaceKind::Small) + 3.0;
+    let mut lines = details.iter().flat_map(|part| part.lines()).flat_map(|line| wrap(m, FaceKind::Small, line, width)).peekable();
+    while top + line_height < rect.bottom() - 8.0 {
+        let Some(mut line) = lines.next() else { break };
+        if top + 2.0 * line_height >= rect.bottom() - 8.0 && lines.peek().is_some() {
+            line = fit(m, FaceKind::Small, &format!("{line}..."), width);
+        }
+        l.pieces.push(Piece::Text { text: line, x, top, face: FaceKind::Small, ink: Ink::Text });
+        top += line_height;
+    }
+}
+
 fn rarity_ink(rarity: Option<ItemRarity>) -> Ink {
     match rarity {
         Some(ItemRarity::Common) => Ink::Common,
@@ -711,6 +842,9 @@ pub fn item_tooltip(m: &dyn Measure, row: &Row, p: (f32, f32), screen: (f32, f32
     })];
     lines.push(row.description.as_deref().unwrap_or("Description unavailable in item data.").to_string());
     lines.extend(row.item_attributes.iter().cloned());
+    if row.item_attributes.is_empty() && !row.tip.is_empty() {
+        lines.push(row.tip.clone());
+    }
     let wrapped: Vec<String> = lines.iter().flat_map(|s| wrap(m, FaceKind::Small, s, TIP_WIDTH - 16.0)).collect();
     let title_w = m.width(FaceKind::Entry, &row.text);
     let body_w = wrapped.iter().map(|s| m.width(FaceKind::Small, s)).fold(0.0f32, f32::max);

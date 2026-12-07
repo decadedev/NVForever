@@ -4,6 +4,9 @@
 
 use super::kit::{ItemRarity, Row};
 
+#[path = "catalog_art.rs"]
+mod catalog_art;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ItemDefinition {
     pub key: &'static str,
@@ -45,29 +48,22 @@ pub fn definition(form: &str) -> Option<ItemDefinition> {
 /// a player's Fallout archives. RP content assets remain the source art; these copies ship
 /// with the engine client.
 pub fn icon_bytes(key: &str) -> Option<&'static [u8]> {
-    Some(match key {
-        "prospectors_pickaxe" => {
-            include_bytes!("../../../assets/rp/mining/prospectors_pickaxe.png")
-        }
-        "steel_pickaxe" => include_bytes!("../../../assets/rp/mining/steel_pickaxe.png"),
-        "masterwork_pickaxe" => include_bytes!("../../../assets/rp/mining/masterwork_pickaxe.png"),
-        "grandmaster_pickaxe" => {
-            include_bytes!("../../../assets/rp/mining/grandmaster_pickaxe.png")
-        }
-        "copper_ore" => include_bytes!("../../../assets/rp/mining/copper_ore.png"),
-        "zinc_ore" => include_bytes!("../../../assets/rp/mining/zinc_ore.png"),
-        "iron_ore" => include_bytes!("../../../assets/rp/mining/iron_ore.png"),
-        "nickel_ore" => include_bytes!("../../../assets/rp/mining/nickel_ore.png"),
-        "silver_ore" => include_bytes!("../../../assets/rp/mining/silver_ore.png"),
-        "tungsten_ore" => include_bytes!("../../../assets/rp/mining/tungsten_ore.png"),
-        "titanium_ore" => include_bytes!("../../../assets/rp/mining/titanium_ore.png"),
-        "uranium_ore" => include_bytes!("../../../assets/rp/mining/uranium_ore.png"),
-        "sulfur" => include_bytes!("../../../assets/rp/mining/sulfur.png"),
-        "saltpeter" => include_bytes!("../../../assets/rp/mining/saltpeter.png"),
-        "iron_ingot" => include_bytes!("../../../assets/rp/mining/iron_ingot.png"),
-        "copper_ingot" => include_bytes!("../../../assets/rp/mining/copper_ingot.png"),
-        _ => return None,
-    })
+    let artwork = match key {
+        "profession-certification" => Some(include_bytes!("../../../assets/rp/professions/certification.png").as_slice()),
+        "profession-work-station" => Some(include_bytes!("../../../assets/rp/professions/work-station.png").as_slice()),
+        "profession-job-board" => Some(include_bytes!("../../../assets/rp/professions/job-board.png").as_slice()),
+        "profession-supply-counter" => Some(include_bytes!("../../../assets/rp/professions/supply-counter.png").as_slice()),
+        _ => None,
+    };
+    artwork.or_else(|| catalog_art::ITEMS.iter().find_map(|&(_, k, bytes)| (k == key).then_some(bytes)))
+}
+
+pub fn icon_for_form(form: &str) -> Option<&'static str> {
+    catalog_art::ITEMS.iter().find_map(|&(id, key, _)| id.eq_ignore_ascii_case(form).then_some(key))
+}
+
+pub fn icon_for_recipe(recipe: &str) -> Option<&'static str> {
+    catalog_art::RECIPES.iter().find_map(|&(id, key)| (id == recipe).then_some(key))
 }
 
 pub fn decorate_tool(row: &mut Row) {

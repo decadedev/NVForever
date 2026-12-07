@@ -20,7 +20,7 @@
 //! This is the model, without Bevy: time comes in as seconds, out go [`Effect`]s. The
 //! commands' names are in [`spec`], in one place, so a server change is one edit.
 
-use super::kit::{Button, Field, Hit, ListState, Quantity, Row, Window};
+use super::kit::{Button, Field, Hit, ListState, Quantity, Row, Window, Workspace};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -504,7 +504,8 @@ pub fn parse_recipes(lines: &[String]) -> Parsed {
             let n: String = can.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
             (if n.is_empty() { String::new() } else { format!("Lv {n}") }, true)
         };
-        out.rows.push(Row { key: Some(key.to_string()), text: name.to_string(), right, tip: fields[1..].join(". "), dim, ..Row::default() });
+        out.rows.push(Row { key: Some(key.to_string()), text: name.to_string(), right, tip: fields[1..].join(". "), dim,
+            item_icon: super::item_ui::icon_for_recipe(key), ..Row::default() });
     }
     out
 }
@@ -572,7 +573,14 @@ fn held(carried: &[(u32, i32, String)], name: &str) -> Option<u32> {
 
 /// The player's inventory as rows: (form, count, name); the key is the form in hex.
 pub fn carried_rows(stacks: &[(u32, i32, String)]) -> Vec<Row> {
-    let mut rows: Vec<Row> = stacks.iter().filter(|(_, n, _)| *n > 0).map(|(f, n, name)| Row { key: Some(format!("{f:08X}")), text: if name.is_empty() { format!("{f:08X}") } else { name.clone() }, right: format!("x{n}"), ..Row::default() }).collect();
+    let mut rows: Vec<Row> = stacks.iter().filter(|(_, n, _)| *n > 0).map(|(f, n, name)| {
+        let form = format!("{f:08X}");
+        Row {
+            item_icon: super::item_ui::icon_for_form(&form),
+            text: if name.is_empty() { form.clone() } else { name.clone() },
+            key: Some(form), right: format!("x{n}"), ..Row::default()
+        }
+    }).collect();
     rows.sort_by(|a, b| a.text.to_lowercase().cmp(&b.text.to_lowercase()));
     rows
 }
@@ -618,6 +626,15 @@ enum Purpose {
     Action,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Browse {
+    source: Vec<Row>,
+    query: String,
+    focused: bool,
+    by_name: bool,
+    craftable: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Request {
     purpose: Purpose,
@@ -660,12 +677,13 @@ pub struct Open {
     carried: Vec<(u32, i32, String)>,
     /// A field being typed into: the button it is for and the words so far.
     pub entry: Option<(usize, String)>,
+    browse: Browse,
 }
 
 impl Open {
     /// Open `id` at time `now`: the window and what it sends first.
     pub fn new(id: MenuId, now: f32) -> (Open, Vec<Effect>) {
-        let mut o = Open { id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new(), entry: None };
+        let mut o = Open { id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new(), entry: None, browse: Browse::default() };
         let mut fx = vec![Effect::Sound(Cue::Open)];
         fx.extend(o.refresh(now));
         (o, fx)
@@ -689,9 +707,7 @@ impl Open {
     pub fn refresh(&mut self, now: f32) -> Vec<Effect> {
         let tab = self.tab_spec();
         if tab.parse == Parse::Carried {
-            self.rows = carried_rows(&self.carried);
-            self.list.fit(self.rows.len(), super::kit::size::ROWS);
-            self.fit_quantity();
+            self.apply_rows(Parsed { rows: carried_rows(&self.carried), status: String::new() });
             return Vec::new();
         }
         let data = (self.id == MenuId::Tools).then(|| DataRequest {
@@ -715,13 +731,10 @@ impl Open {
         self.carried = carried;
         match self.tab_spec().parse {
             Parse::Carried => {
-                self.rows = carried_rows(&self.carried);
-                self.list.fit(self.rows.len(), super::kit::size::ROWS);
-                self.fit_quantity();
+                self.apply_rows(Parsed { rows: carried_rows(&self.carried), status: self.note.clone() });
             }
             Parse::Prices(Trade::Sell) => {
-                self.mark_held();
-                self.fit_quantity();
+                self.apply_rows(Parsed { rows: self.browse.source.clone(), status: self.note.clone() });
             }
             _ => {}
         }
@@ -746,11 +759,20 @@ impl Open {
 
     /// A field is open: typing goes to it.
     pub fn typing(&self) -> bool {
-        self.entry.is_some()
+        self.entry.is_some() || self.browse.focused
     }
 
     /// Typed text, into the open field.
     pub fn type_text(&mut self, t: &str) {
+        if self.browse.focused {
+            for c in t.chars().filter(|c| !c.is_control()) {
+                if self.browse.query.chars().count() < 80 {
+                    self.browse.query.push(c);
+                }
+            }
+            self.apply_filter(true);
+            return;
+        }
         let Some((_, text)) = self.entry.as_mut() else { return };
         for c in t.chars().filter(|c| typeable(*c)) {
             if text.chars().count() < FIELD_MAX {
@@ -760,6 +782,11 @@ impl Open {
     }
 
     pub fn backspace(&mut self) {
+        if self.browse.focused {
+            self.browse.query.pop();
+            self.apply_filter(true);
+            return;
+        }
         if let Some((_, text)) = self.entry.as_mut() {
             text.pop();
         }
@@ -767,6 +794,10 @@ impl Open {
 
     /// Esc in a field: it goes, the window stays.
     pub fn cancel_entry(&mut self) -> Vec<Effect> {
+        if self.browse.focused {
+            self.browse.focused = false;
+            return vec![Effect::Sound(Cue::Close), Effect::Close];
+        }
         match self.entry.take() {
             Some(_) => vec![Effect::Sound(Cue::Close)],
             None => Vec::new(),
@@ -775,6 +806,10 @@ impl Open {
 
     /// Enter in a field: its button's command with the words.
     pub fn submit_entry(&mut self, now: f32) -> Vec<Effect> {
+        if self.browse.focused {
+            self.browse.focused = false;
+            return Vec::new();
+        }
         let Some((b, text)) = self.entry.clone() else { return Vec::new() };
         let text = text.trim().to_string();
         let Some(act) = self.tab_spec().acts.get(b).copied() else {
@@ -905,20 +940,70 @@ impl Open {
     }
 
     fn apply_rows(&mut self, parsed: Parsed) {
-        let keep = self.selected_row().and_then(|r| r.key.clone());
+        let selected = self.identity();
         self.rows = parsed.rows;
         self.note = parsed.status;
         if self.tab_spec().parse == Parse::Prices(Trade::Sell) {
             self.mark_held();
         }
-        if let Some(i) = keep.and_then(|k| self.rows.iter().position(|r| r.key.as_deref() == Some(k.as_str()))) {
-            self.list.selected = Some(i);
+        if self.browse_labels().is_some() {
+            self.browse.source = std::mem::take(&mut self.rows);
+            self.rebuild_view(selected, false);
+        } else {
+            self.restore_selection(selected);
         }
+    }
+
+    fn identity(&self) -> Option<(Option<String>, String)> {
+        self.selected_row().map(|row| (row.key.clone(), row.text.clone()))
+    }
+
+    fn restore_selection(&mut self, identity: Option<(Option<String>, String)>) {
+        self.list.selected = identity.and_then(|(key, name)| self.rows.iter().position(|row| {
+            match &key {
+                Some(key) => row.key.as_ref() == Some(key),
+                None => row.key.is_none() && row.text == name,
+            }
+        }));
         self.list.fit(self.rows.len(), super::kit::size::ROWS);
         if self.list.selected.is_none() && !self.rows.is_empty() {
             self.list.select(0, self.rows.len(), super::kit::size::ROWS);
         }
         self.fit_quantity();
+    }
+
+    fn browse_labels(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        Some(match self.id {
+            MenuId::Skills => ("profession-certification", "Profession", "Level"),
+            MenuId::Craft => ("profession-work-station", "Recipe", "Craftable"),
+            MenuId::Contracts => ("profession-job-board", "Order", "Terms"),
+            MenuId::Merchant => ("profession-supply-counter", "Item", "Quote"),
+            MenuId::Stash => ("profession-supply-counter", "Item", "Count"),
+            _ => return None,
+        })
+    }
+
+    fn apply_filter(&mut self, reset_scroll: bool) {
+        self.rebuild_view(self.identity(), reset_scroll);
+        self.confirm = None;
+    }
+
+    fn rebuild_view(&mut self, selected: Option<(Option<String>, String)>, reset_scroll: bool) {
+        let query = self.browse.query.to_lowercase();
+        let terms: Vec<_> = query.split_whitespace().collect();
+        self.rows = self.browse.source.iter().filter(|row| {
+            if self.browse.craftable && row.dim { return false }
+            if terms.is_empty() { return true }
+            let text = format!("{} {} {}", row.text, row.right, row.tip).to_lowercase();
+            terms.iter().all(|term| text.contains(term))
+        }).cloned().collect();
+        if self.browse.by_name {
+            self.rows.sort_by_cached_key(|row| row.text.to_lowercase());
+        }
+        if reset_scroll {
+            self.list.scroll = 0;
+        }
+        self.restore_selection(selected);
     }
 
     fn selected_row(&self) -> Option<&Row> {
@@ -959,7 +1044,9 @@ impl Open {
             tabs: s.tabs.iter().map(|t| t.name.to_string()).collect(),
             tab: self.tab,
             rows: self.rows.clone(),
-            empty: if self.waiting() { "Asking the server...".into() } else { tab.empty.to_string() },
+            empty: if self.waiting() { "Asking the server...".into() }
+                else if !self.browse.source.is_empty() { "No matching entries.".into() }
+                else { tab.empty.to_string() },
             list: self.list,
             buttons,
             quantity: self.quantity,
@@ -974,6 +1061,12 @@ impl Open {
                     _ => "",
                 };
                 Field { hint: hint.to_string(), text: text.clone() }
+            }),
+            workspace: self.browse_labels().map(|(artwork, column, value_column)| Workspace {
+                artwork, column, value_column, query: self.browse.query.clone(),
+                searching: self.browse.focused, by_name: self.browse.by_name,
+                available: (self.id == MenuId::Craft).then_some(self.browse.craftable),
+                total: self.browse.source.len(),
             }),
         }
     }
@@ -990,6 +1083,9 @@ impl Open {
     /// by ten (shift held).
     pub fn click(&mut self, hit: Hit, share: u16, big: bool, now: f32) -> Vec<Effect> {
         use super::kit::size::ROWS;
+        if hit != Hit::Search {
+            self.browse.focused = false;
+        }
         let len = self.rows.len();
         match hit {
             Hit::Close => vec![Effect::Sound(Cue::Close), Effect::Close],
@@ -1002,6 +1098,7 @@ impl Open {
                 self.confirm = None;
                 self.quantity = None;
                 self.entry = None;
+                self.browse = Browse::default();
                 if let Some(r) = self.waiting.as_mut().filter(|r| r.purpose == Purpose::List) {
                     r.stale = true;
                 }
@@ -1017,6 +1114,26 @@ impl Open {
                 self.confirm = None;
                 self.fit_quantity();
                 vec![Effect::Sound(Cue::Focus)]
+            }
+            Hit::Search if self.browse_labels().is_some() => {
+                self.entry = None;
+                self.browse.focused = true;
+                vec![Effect::Sound(Cue::Focus)]
+            }
+            Hit::ClearSearch if self.browse_labels().is_some() => {
+                self.browse.query.clear();
+                self.apply_filter(true);
+                Vec::new()
+            }
+            Hit::Sort if self.browse_labels().is_some() => {
+                self.browse.by_name = !self.browse.by_name;
+                self.apply_filter(true);
+                Vec::new()
+            }
+            Hit::Availability if self.id == MenuId::Craft => {
+                self.browse.craftable = !self.browse.craftable;
+                self.apply_filter(true);
+                Vec::new()
             }
             Hit::ScrollUp => {
                 self.list.scroll_by(-1, len, ROWS);
@@ -1298,6 +1415,28 @@ mod tests {
         assert_eq!(open.rows[0].item_icon, None);
         assert_eq!(open.rows[1].item_icon, Some("steel_pickaxe"));
         assert!(open.rows[1].item_attributes.contains(&"Double yield: 60 per 1000".to_string()));
+    }
+
+    #[test]
+    fn craft_search_sort_and_filter_keep_the_command_key() {
+        let (mut open, _) = Open::new(MenuId::Craft, 0.0);
+        open.cancel();
+        open.apply_rows(parse_recipes(&[
+            "smelt_copper: Copper Ingot | 3 Copper Ore | Smelting 20, 6 s, 2 XP | you can make 2".into(),
+            "smelt_brass: Brass Ingot | 2 Copper Ore, 2 Zinc Ore | Smelting 30, 7 s, 5 XP | requires level 30".into(),
+            "smelt_iron: Iron Ingot | 3 Scrap Metal | Smelting 1, 4 s, 1 XP | you can make 5".into(),
+        ]));
+        open.click(Hit::Search, 0, false, 0.1);
+        open.type_text("copper ore");
+        assert_eq!(open.rows.len(), 2);
+        open.click(Hit::Sort, 0, false, 0.2);
+        assert_eq!(open.rows[0].text, "Brass Ingot");
+        open.click(Hit::Availability, 0, false, 0.3);
+        assert_eq!(open.rows.len(), 1);
+        assert_eq!(open.selected_row().unwrap().key.as_deref(), Some("smelt_copper"));
+        assert_eq!(open.window(0.3).workspace.unwrap().total, 3);
+        assert!(open.click(Hit::Button(0), 0, false, 0.4)
+            .contains(&Effect::Send("/craft smelt_copper 1".into())));
     }
 
     #[test]
