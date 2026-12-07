@@ -21,6 +21,11 @@
 //! commands' names are in [`spec`], in one place, so a server change is one edit.
 
 use super::kit::{Button, Field, Hit, ListState, Quantity, Row, Window};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_REPLY: AtomicU64 = AtomicU64::new(1);
 
 /// After the first line of an answer, how long more lines of it may take, seconds.
 pub const GATHER_SECS: f32 = 0.35;
@@ -588,6 +593,8 @@ fn typeable(c: char) -> bool {
 pub enum Effect {
     /// Send this line to the server, as typed chat.
     Send(String),
+    /// Request a correlated data reply from the existing CHAT command.
+    Request(String, u64),
     /// Run this line in the game's console.
     Console(String),
     Close,
@@ -622,6 +629,14 @@ struct Request {
     sent: f32,
     lines: Vec<String>,
     last: Option<f32>,
+    data: Option<DataRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DataRequest {
+    id: u64,
+    pages: Option<u64>,
+    items: BTreeMap<u64, Vec<Value>>,
 }
 
 /// An open window.
@@ -679,8 +694,17 @@ impl Open {
             self.fit_quantity();
             return Vec::new();
         }
-        self.waiting = Some(Request { purpose: Purpose::List, quiet: None, stale: false, sent: now, lines: Vec::new(), last: None });
-        vec![Effect::Send(tab.list.to_string())]
+        let data = (self.id == MenuId::Tools).then(|| DataRequest {
+            id: NEXT_REPLY.fetch_add(1, Ordering::Relaxed),
+            pages: None,
+            items: BTreeMap::new(),
+        });
+        let effect = match &data {
+            Some(data) => Effect::Request(tab.list.to_string(), data.id),
+            None => Effect::Send(tab.list.to_string()),
+        };
+        self.waiting = Some(Request { purpose: Purpose::List, quiet: None, stale: false, sent: now, lines: Vec::new(), last: None, data });
+        vec![effect]
     }
 
     /// The player's inventory changed (for a carried tab).
@@ -761,22 +785,81 @@ impl Open {
             return vec![Effect::Sound(Cue::Refused)];
         }
         self.entry = None;
-        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None });
+        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None, data: None });
         vec![Effect::Sound(Cue::Picked), Effect::Send(act.command.replace("{text}", &text))]
     }
 
     /// A line the server sent to this player only. True when the window took it.
+    #[cfg(test)]
     pub fn take_line(&mut self, line: &str, now: f32) -> bool {
+        self.take_reply_line(None, line, now)
+    }
+
+    pub fn take_reply_line(&mut self, rid: Option<u64>, line: &str, now: f32) -> bool {
         let Some(r) = self.waiting.as_mut() else { return false };
+        if r.data.as_ref().map(|data| data.id) != rid {
+            return false;
+        }
         r.lines.push(line.to_string());
         r.last = Some(now);
         true
     }
 
+    pub fn take_data(&mut self, reply: &Value) {
+        let Some(request) = self.waiting.as_mut().filter(|request| !request.stale) else { return };
+        let Some(data) = request.data.as_mut() else { return };
+        if reply["rid"].as_u64() != Some(data.id) || reply["what"] != "tools" {
+            return;
+        }
+        let (Some(page), Some(pages), Some(items)) = (
+            reply["page"].as_u64(), reply["pages"].as_u64(), reply["items"].as_array(),
+        ) else { return };
+        if page == 0 || page > pages || data.pages.is_some_and(|expected| expected != pages) {
+            return;
+        }
+        data.pages = Some(pages);
+        data.items.insert(page, items.clone());
+        if data.items.len() as u64 != pages {
+            return;
+        }
+        let rows = std::mem::take(&mut data.items).into_values().flatten().filter_map(|item| {
+            let form = item["form"].as_str()?;
+            let name = item["name"].as_str()?;
+            let tier = item["tier"].as_u64()?;
+            let level = item["level"].as_u64()?;
+            let classes = item["classes"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+            let strike = item["strike_factor"].as_f64();
+            let bonus = item["bonus"].as_u64();
+            let mut details = vec![format!("Tool tier: {tier}"), format!("Required mining level: {level}")];
+            if !classes.is_empty() {
+                details.push(format!("Works as: {classes}"));
+            }
+            if let Some(strike) = strike {
+                details.push(format!("Strike factor: {strike:.2}"));
+            }
+            if let Some(bonus) = bonus {
+                details.push(format!("Double yield: {bonus} per 1000"));
+            }
+            let mut row = Row {
+                key: Some(form.to_owned()), text: name.to_owned(),
+                right: format!("Tier {tier}"), tip: details.join(". "),
+                ..Row::default()
+            };
+            super::item_ui::decorate_tool(&mut row);
+            if row.item_icon.is_some() {
+                row.item_attributes.extend(details);
+            }
+            Some(row)
+        }).collect();
+        self.waiting = None;
+        self.apply_rows(Parsed { rows, status: String::new() });
+    }
+
     /// Time passes: an answer complete, or no answer.
     pub fn tick(&mut self, now: f32) -> Vec<Effect> {
         let Some(r) = self.waiting.as_ref() else { return Vec::new() };
-        let done = r.last.is_some_and(|l| now - l >= GATHER_SECS - 1e-3);
+        let done = r.data.is_none() && r.last.is_some_and(|l| now - l >= GATHER_SECS - 1e-3);
         let late = now - r.sent >= if r.quiet.is_some() && r.lines.is_empty() { QUIET_SECS } else { TIMEOUT_SECS };
         if !done && !late {
             return Vec::new();
@@ -808,20 +891,7 @@ impl Open {
                     Parse::Skills => parse_skills(&reply),
                     Parse::Chars => parse_chars(&reply),
                 };
-                let keep = self.selected_row().and_then(|r| r.key.clone());
-                self.rows = parsed.rows;
-                self.note = parsed.status;
-                if self.tab_spec().parse == Parse::Prices(Trade::Sell) {
-                    self.mark_held();
-                }
-                if let Some(i) = keep.and_then(|k| self.rows.iter().position(|r| r.key.as_deref() == Some(k.as_str()))) {
-                    self.list.selected = Some(i);
-                }
-                self.list.fit(self.rows.len(), super::kit::size::ROWS);
-                if self.list.selected.is_none() && !self.rows.is_empty() {
-                    self.list.select(0, self.rows.len(), super::kit::size::ROWS);
-                }
-                self.fit_quantity();
+                self.apply_rows(parsed);
                 Vec::new()
             }
             Purpose::Action => {
@@ -832,6 +902,23 @@ impl Open {
                 fx
             }
         }
+    }
+
+    fn apply_rows(&mut self, parsed: Parsed) {
+        let keep = self.selected_row().and_then(|r| r.key.clone());
+        self.rows = parsed.rows;
+        self.note = parsed.status;
+        if self.tab_spec().parse == Parse::Prices(Trade::Sell) {
+            self.mark_held();
+        }
+        if let Some(i) = keep.and_then(|k| self.rows.iter().position(|r| r.key.as_deref() == Some(k.as_str()))) {
+            self.list.selected = Some(i);
+        }
+        self.list.fit(self.rows.len(), super::kit::size::ROWS);
+        if self.list.selected.is_none() && !self.rows.is_empty() {
+            self.list.select(0, self.rows.len(), super::kit::size::ROWS);
+        }
+        self.fit_quantity();
     }
 
     fn selected_row(&self) -> Option<&Row> {
@@ -998,7 +1085,7 @@ impl Open {
         }
         self.confirm = None;
         let n = self.quantity.map_or(1, |q| q.value);
-        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None });
+        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None, data: None });
         vec![Effect::Sound(Cue::Picked), Effect::Send(command(&act, &key, n))]
     }
 
@@ -1183,6 +1270,34 @@ mod tests {
         assert!(refusal("There is no \"ore\" in it."));
         assert!(!refusal("You take 5 Scrap Metal."));
         assert!(!refusal("You gave up Mining Guild. Your levels are kept."));
+    }
+
+    #[test]
+    fn tools_wait_for_all_matching_pages_and_use_canonical_forms() {
+        let (mut open, effects) = Open::new(MenuId::Tools, 0.0);
+        let rid = effects.iter().find_map(|e| match e {
+            Effect::Request(line, rid) if line == "/tools" => Some(*rid),
+            _ => None,
+        }).unwrap();
+        let page = |id, page, item| serde_json::json!({
+            "rid": id, "what": "tools", "page": page, "pages": 2, "items": [item]
+        });
+        let steel = serde_json::json!({
+            "form": "0A000A01", "name": "Steel Pickaxe", "tier": 3, "level": 40,
+            "classes": ["pickaxe"], "strike_factor": 0.7, "bonus": 60
+        });
+        let shovel = serde_json::json!({
+            "form": "0011E46F", "name": "Shovel", "tier": 1, "level": 1, "classes": ["shovel"]
+        });
+        open.take_data(&page(rid + 1, 1, shovel.clone()));
+        open.take_data(&page(rid, 2, steel));
+        assert!(open.rows.is_empty() && open.waiting());
+        assert!(!open.take_line("unrelated notice", 0.2));
+        open.take_data(&page(rid, 1, shovel));
+        assert!(!open.waiting());
+        assert_eq!(open.rows[0].item_icon, None);
+        assert_eq!(open.rows[1].item_icon, Some("steel_pickaxe"));
+        assert!(open.rows[1].item_attributes.contains(&"Double yield: 60 per 1000".to_string()));
     }
 
     #[test]

@@ -97,8 +97,7 @@ impl Measure for Mono {
     }
 }
 
-/// How a piece is coloured: all of them are the interface colour at some brightness, but
-/// [`Ink::Warn`] (refusals, a step that cannot be undone).
+/// How a piece is coloured: interface tones, semantic warnings and item-rarity accents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ink {
     /// Words, full brightness.
@@ -109,6 +108,11 @@ pub enum Ink {
     Selected,
     /// A warning or a refusal.
     Warn,
+    Common,
+    Uncommon,
+    Rare,
+    Epic,
+    Legendary,
     /// The window's backing.
     Backing,
     /// Frames and rules.
@@ -132,6 +136,8 @@ pub enum Piece {
     Fill { rect: Rect, ink: Ink },
     /// A box's edge, `line` units thick.
     Frame { rect: Rect, ink: Ink, line: f32 },
+    /// A bundled original item icon, drawn by the native UI renderer.
+    Image { key: String, rect: Rect },
 }
 
 /// What a point on a window is: the parts the pointer can work.
@@ -196,7 +202,18 @@ pub struct Row {
     pub progress: Option<f32>,
     /// Drawn dim: shown but not available now.
     pub dim: bool,
+    /// Optional bundled item icon key; used by item-aware rows only.
+    pub item_icon: Option<&'static str>,
+    /// Explicit rarity metadata. None means the source definition has no rarity.
+    pub rarity: Option<ItemRarity>,
+    /// Authored description, when present in the item definition.
+    pub description: Option<String>,
+    /// Source-backed attributes, never inferred from tier or value.
+    pub item_attributes: Vec<String>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemRarity { Common, Uncommon, Rare, Epic, Legendary }
 
 impl Row {
     #[cfg(test)]
@@ -513,10 +530,20 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
         } else if hovered {
             l.pieces.push(Piece::Frame { rect: r, ink: Ink::Highlight, line: LINE });
         }
-        let ink = if selected { Ink::Selected } else if row.dim { Ink::Dim } else { Ink::Text };
+        let icon_w = if row.item_icon.is_some() { 42.0 } else { 0.0 };
+        if let Some(key) = row.item_icon {
+            let side = (r.h - 8.0).min(38.0);
+            l.pieces.push(Piece::Image { key: key.to_string(), rect: Rect::new(r.x + 4.0, r.y + (r.h - side) / 2.0, side, side) });
+        }
         let right_w = if row.right.is_empty() { 0.0 } else { m.width(FaceKind::Small, &row.right) + 8.0 };
         let text_top = r.y + ROW_PAD / 2.0;
-        l.pieces.push(Piece::Text { text: fit(m, FaceKind::Entry, &row.text, r.w - 12.0 - right_w), x: r.x + 6.0, top: text_top, face: FaceKind::Entry, ink });
+        let name_ink = match row.rarity {
+            Some(rarity) => rarity_ink(Some(rarity)),
+            None if selected => Ink::Selected,
+            None if row.dim => Ink::Dim,
+            None => Ink::Text,
+        };
+        l.pieces.push(Piece::Text { text: fit(m, FaceKind::Entry, &row.text, r.w - 12.0 - right_w - icon_w), x: r.x + 6.0 + icon_w, top: text_top, face: FaceKind::Entry, ink: name_ink });
         if !row.right.is_empty() {
             l.pieces.push(Piece::Text {
                 text: row.right.clone(),
@@ -661,6 +688,45 @@ pub fn tooltip(m: &dyn Measure, text: &str, p: (f32, f32), screen: (f32, f32)) -
         pieces.push(Piece::Text { text: line, x: x + 8.0, top: y + 6.0 + m.line(FaceKind::Small) * i as f32, face: FaceKind::Small, ink: Ink::Text });
     }
     (r, pieces)
+}
+
+fn rarity_ink(rarity: Option<ItemRarity>) -> Ink {
+    match rarity {
+        Some(ItemRarity::Common) => Ink::Common,
+        Some(ItemRarity::Uncommon) => Ink::Uncommon,
+        Some(ItemRarity::Rare) => Ink::Rare,
+        Some(ItemRarity::Epic) => Ink::Epic,
+        Some(ItemRarity::Legendary) => Ink::Legendary,
+        None => Ink::Text,
+    }
+}
+
+/// Structured item hover panel shared by RP windows. Missing fields are labeled, never guessed.
+pub fn item_tooltip(m: &dyn Measure, row: &Row, p: (f32, f32), screen: (f32, f32)) -> (Rect, Vec<Piece>) {
+    use size::TIP_WIDTH;
+    let mut lines = vec![format!("Rarity: {}", match row.rarity {
+        Some(ItemRarity::Common) => "Common", Some(ItemRarity::Uncommon) => "Uncommon",
+        Some(ItemRarity::Rare) => "Rare", Some(ItemRarity::Epic) => "Epic",
+        Some(ItemRarity::Legendary) => "Legendary", None => "Unassigned",
+    })];
+    lines.push(row.description.as_deref().unwrap_or("Description unavailable in item data.").to_string());
+    lines.extend(row.item_attributes.iter().cloned());
+    let wrapped: Vec<String> = lines.iter().flat_map(|s| wrap(m, FaceKind::Small, s, TIP_WIDTH - 16.0)).collect();
+    let title_w = m.width(FaceKind::Entry, &row.text);
+    let body_w = wrapped.iter().map(|s| m.width(FaceKind::Small, s)).fold(0.0f32, f32::max);
+    let w = title_w.max(body_w).min(TIP_WIDTH - 16.0) + 16.0;
+    let h = m.line(FaceKind::Entry) + wrapped.len() as f32 * m.line(FaceKind::Small) + 18.0;
+    let mut x = p.0 + 18.0;
+    let mut y = p.1 + 18.0;
+    if x + w > screen.0 { x = (p.0 - 8.0 - w).max(0.0); }
+    if y + h > screen.1 { y = (p.1 - 8.0 - h).max(0.0); }
+    let rect = Rect::new(x, y, w, h);
+    let mut pieces = vec![Piece::Fill { rect, ink: Ink::Backing }, Piece::Frame { rect, ink: Ink::Frame, line: 1.0 }];
+    pieces.push(Piece::Text { text: fit(m, FaceKind::Entry, &row.text, w - 16.0), x: x + 8.0, top: y + 5.0, face: FaceKind::Entry, ink: rarity_ink(row.rarity) });
+    for (i, line) in wrapped.into_iter().enumerate() {
+        pieces.push(Piece::Text { text: line, x: x + 8.0, top: y + 8.0 + m.line(FaceKind::Entry) + m.line(FaceKind::Small) * i as f32, face: FaceKind::Small, ink: Ink::Text });
+    }
+    (rect, pieces)
 }
 
 /// The tooltip a hit shows: a row's tip, or its words when they were cut.
@@ -819,6 +885,16 @@ mod tests {
         let (r, pieces) = tooltip(&m, "Mining 20+; tiers Journeyman 40, Master 70, Grandmaster 90", (SCREEN.0 - 4.0, SCREEN.1 - 4.0), SCREEN);
         assert!(r.right() <= SCREEN.0 && r.bottom() <= SCREEN.1 && r.x >= 0.0 && r.y >= 0.0);
         assert!(pieces.len() >= 3);
+    }
+
+    #[test]
+    fn item_tooltip_keeps_rarity_color_and_source_backed_fields() {
+        let row = Row { text: "Steel Pickaxe".into(), rarity: Some(ItemRarity::Rare), description: None,
+            item_attributes: vec!["Tool tier: 3".into(), "Weight: 9".into()], ..Row::default() };
+        let (_, pieces) = item_tooltip(&Mono::default(), &row, (500.0, 400.0), SCREEN);
+        assert!(pieces.iter().any(|p| matches!(p, Piece::Text { text, ink: Ink::Rare, .. } if text == "Steel Pickaxe")));
+        assert!(pieces.iter().any(|p| matches!(p, Piece::Text { text, .. } if text.contains("Description unavailable"))));
+        assert!(pieces.iter().any(|p| matches!(p, Piece::Text { text, .. } if text == "Tool tier: 3")));
     }
 
     #[test]

@@ -33,6 +33,7 @@
 pub mod chatbox;
 pub mod draw;
 pub mod kit;
+mod item_ui;
 pub mod menus;
 pub mod wheel;
 
@@ -122,9 +123,15 @@ impl RpUi {
 
     /// A line the server sent to this player only (a tell or a notice). True when a window
     /// took it as its answer; the chat then keeps it without showing it.
-    pub fn take_line(&mut self, line: &str) -> bool {
+    pub fn take_reply_line(&mut self, rid: Option<u64>, line: &str) -> bool {
         let now = self.now;
-        self.open.as_mut().is_some_and(|o| o.take_line(line, now))
+        self.open.as_mut().is_some_and(|o| o.take_reply_line(rid, line, now))
+    }
+
+    pub fn take_data(&mut self, reply: &serde_json::Value) {
+        if let Some(open) = self.open.as_mut() {
+            open.take_data(reply);
+        }
     }
 
     /// Open window `id` (closing any other); its first effects.
@@ -249,6 +256,14 @@ fn run(ui: &mut RpUi, fx: Vec<Effect>, coop: Option<&Coop>, sounds: &mut Message
             Effect::Send(line) => {
                 info!("rp: ui: sends {line:?}");
                 if !super::chat::send(coop, &line) {
+                    if let Some(o) = ui.open.as_mut() {
+                        o.said = Some(("Not sent: no link to the server.".into(), true, ui.now));
+                        o.cancel();
+                    }
+                }
+            }
+            Effect::Request(line, rid) => {
+                if !super::chat::send_with_id(coop, &line, Some(rid)) {
                     if let Some(o) = ui.open.as_mut() {
                         o.said = Some(("Not sent: no link to the server.".into(), true, ui.now));
                         o.cancel();

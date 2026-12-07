@@ -9,13 +9,14 @@
 //!
 //! Clean room: our own code, written for FALLOUT RP.
 
-use super::kit::{self, FaceKind, Ink, Measure, Piece};
+use super::kit::{self, FaceKind, Hit, Ink, Measure, Piece};
 use super::RpUi;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use nvf_assets::GameData;
 use nvf_play::interface::{amber, at, bc_supported, set_line, u, Face};
 use nvf_play::start_menu::Faces;
+use std::collections::HashMap;
 
 /// Above the HUD and the quick loot list, under the game's own menus.
 const Z: i32 = 60;
@@ -48,6 +49,11 @@ pub fn colour(ink: Ink) -> Color {
         Ink::Text | Ink::Selected => amber(255.0),
         Ink::Dim => amber(127.0).with_alpha(0.5),
         Ink::Warn => Color::srgb(1.0, 0.36, 0.26),
+        Ink::Common => Color::srgb(0.85, 0.78, 0.63),
+        Ink::Uncommon => Color::srgb(0.38, 0.72, 0.42),
+        Ink::Rare => Color::srgb(0.30, 0.61, 0.88),
+        Ink::Epic => Color::srgb(0.71, 0.48, 0.91),
+        Ink::Legendary => Color::srgb(0.96, 0.70, 0.20),
         Ink::Backing => Color::BLACK.with_alpha(0.84),
         Ink::Shade => Color::BLACK.with_alpha(0.42),
         Ink::Frame => amber(200.0),
@@ -81,6 +87,7 @@ pub(crate) fn draw(
     (menu_font, mut fonts): (Option<ResMut<nvf_play::pause::MenuFont>>, Option<ResMut<Assets<bevy::text::Font>>>),
     (data, mut images, formats): (Option<Res<GameData>>, ResMut<Assets<Image>>, Option<Res<CompressedImageFormatSupport>>),
     mut kit: Local<Kit>,
+    mut item_images: Local<HashMap<String, Handle<Image>>>,
     mut drawn: Local<Drawn>,
     roots: Query<Entity, With<Root>>,
 ) {
@@ -129,7 +136,13 @@ pub(crate) fn draw(
             let laid = kit::layout(&w, &m, screen);
             pieces.extend(laid.pieces.iter().cloned());
             if let (Some(h), Some(p)) = (super::resting(ui), ui.pointer) {
-                if let Some(tip) = kit::tip_for(&w, &laid, &m, h) {
+                if let Hit::Row(i) = h {
+                    if let Some(row) = w.rows.get(i).filter(|row| row.item_icon.is_some()) {
+                        pieces.extend(kit::item_tooltip(&m, row, p, screen).1);
+                    } else if let Some(tip) = kit::tip_for(&w, &laid, &m, h) {
+                        pieces.extend(kit::tooltip(&m, &tip, p, screen).1);
+                    }
+                } else if let Some(tip) = kit::tip_for(&w, &laid, &m, h) {
                     pieces.extend(kit::tooltip(&m, &tip, p, screen).1);
                 }
             }
@@ -154,12 +167,12 @@ pub(crate) fn draw(
         commands.entity(e).despawn_related::<Children>();
         let pieces = key.0.clone();
         let faces = faces.clone();
-        commands.entity(e).with_children(|p| spawn(p, &pieces, &faces));
+        commands.entity(e).with_children(|p| spawn(p, &pieces, &faces, &mut images, &mut item_images));
     }
     *drawn = Some(key);
 }
 
-fn spawn(p: &mut ChildSpawnerCommands, pieces: &[Piece], faces: &Faces) {
+fn spawn(p: &mut ChildSpawnerCommands, pieces: &[Piece], faces: &Faces, images: &mut Assets<Image>, cache: &mut HashMap<String, Handle<Image>>) {
     let m = FaceMeasure(faces);
     for piece in pieces {
         match piece {
@@ -168,6 +181,18 @@ fn spawn(p: &mut ChildSpawnerCommands, pieces: &[Piece], faces: &Faces) {
             }
             Piece::Frame { rect, ink, line } => {
                 p.spawn((Node { border: UiRect::all(u(*line)), ..at(rect.x, rect.y, rect.w, rect.h) }, BorderColor::all(colour(*ink)), Pickable::IGNORE));
+            }
+            Piece::Image { key, rect } => {
+                let handle = cache.entry(key.clone()).or_insert_with(|| {
+                    let Some(bytes) = super::item_ui::icon_bytes(key) else { return Handle::default() };
+                    match Image::from_buffer(bytes, bevy::image::ImageType::Extension("png"), default(), true, default(), default()) {
+                        Ok(image) => images.add(image),
+                        Err(error) => { warn!("RP item icon {key}: {error}"); Handle::default() }
+                    }
+                }).clone();
+                if handle != Handle::default() {
+                    p.spawn((at(rect.x, rect.y, rect.w, rect.h), ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(handle) }, Pickable::IGNORE));
+                }
             }
             Piece::Text { text, x, top, face, ink } => {
                 let f = m.face(*face);

@@ -106,8 +106,16 @@ fn shown(k: u8, text: &str) -> String {
 fn take(mut chat: ResMut<RpChat>, mut ui: ResMut<super::ui::RpUi>) {
     for item in std::mem::take(&mut chat.inbox) {
         if let Some((k, text)) = rp::decode_text(&item) {
+            let reply = (k == kind::CHAT).then(|| serde_json::from_str::<Value>(&text).ok()).flatten();
+            if let Some(reply) = &reply {
+                if reply["ch"] == "data" {
+                    ui.take_data(reply);
+                    continue;
+                }
+            }
             let line = shown(k, &text);
-            if to_me(k, &text) && ui.take_line(&line) {
+            let rid = reply.as_ref().and_then(|v| v["rid"].as_u64());
+            if to_me(k, &text) && ui.take_reply_line(rid, &line) {
                 info!("rp: chat: (to the window) {line}");
                 chat.push_quiet(line);
                 continue;
@@ -120,8 +128,15 @@ fn take(mut chat: ResMut<RpChat>, mut ui: ResMut<super::ui::RpUi>) {
 
 /// Send a line typed by the player to the server; false with no link.
 pub fn send(coop: Option<&Coop>, line: &str) -> bool {
+    send_with_id(coop, line, None)
+}
+
+pub fn send_with_id(coop: Option<&Coop>, line: &str, rid: Option<u64>) -> bool {
     let line: String = line.chars().filter(|c| !c.is_control()).take(MAX_INPUT).collect();
-    let v = serde_json::json!({ "line": line });
+    let v = match rid {
+        Some(rid) => serde_json::json!({ "line": line, "rid": rid }),
+        None => serde_json::json!({ "line": line }),
+    };
     coop.is_some_and(|c| c.rp_send(rp::encode_text(kind::CHAT, &v.to_string())))
 }
 
