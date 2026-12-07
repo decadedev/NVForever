@@ -136,7 +136,7 @@ impl RpUi {
 
     /// Open window `id` (closing any other); its first effects.
     pub fn open_menu(&mut self, id: MenuId) -> Vec<Effect> {
-        let (o, fx) = Open::new(id, self.now);
+        let (o, fx) = Open::structured(id, self.now);
         info!("rp: ui: {} opened", id.title());
         self.open = Some(o);
         self.drag = None;

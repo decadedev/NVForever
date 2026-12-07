@@ -20,7 +20,7 @@
 //! This is the model, without Bevy: time comes in as seconds, out go [`Effect`]s. The
 //! commands' names are in [`spec`], in one place, so a server change is one edit.
 
-use super::kit::{Button, Field, Hit, ListState, Quantity, Row, Window, Workspace};
+use super::kit::{Button, Field, Hit, ItemRarity, ListState, Quantity, Row, Window, Workspace};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -652,8 +652,138 @@ struct Request {
 #[derive(Clone, Debug, PartialEq)]
 struct DataRequest {
     id: u64,
+    /// The `what` this tab's list command answers with.
+    what: &'static str,
     pages: Option<u64>,
+    head: Value,
     items: BTreeMap<u64, Vec<Value>>,
+}
+
+/// The data reply a list tab asks for; `None` for the lists the server only answers in text.
+fn data_what(id: MenuId, parse: Parse, structured: bool) -> Option<&'static str> {
+    match parse {
+        _ if id == MenuId::Tools => Some("tools"),
+        Parse::Prices(_) if structured => Some("prices"),
+        Parse::Recipes if structured => Some("recipes"),
+        Parse::Stash if structured => Some("stash"),
+        _ => None,
+    }
+}
+
+fn rarity_of(item: &Value) -> Option<ItemRarity> {
+    match item["rarity"].as_str()? {
+        "common" => Some(ItemRarity::Common),
+        "uncommon" => Some(ItemRarity::Uncommon),
+        "rare" => Some(ItemRarity::Rare),
+        "epic" => Some(ItemRarity::Epic),
+        "legendary" => Some(ItemRarity::Legendary),
+        _ => None,
+    }
+}
+
+/// Icon, rarity and authored text the server sent with an item stack or ware.
+fn decorate(row: &mut Row, item: &Value) {
+    if let Some(form) = item["form"].as_str() {
+        row.item_icon = row.item_icon.or_else(|| super::item_ui::icon_for_form(form));
+    }
+    row.rarity = rarity_of(item);
+    row.description = item["desc"].as_str().map(str::to_owned);
+}
+
+fn count(v: &Value) -> u64 {
+    v.as_u64().unwrap_or(0)
+}
+
+/// `/prices` as a data reply: one row a ware for the side shown.
+pub fn data_prices(head: &Value, items: &[Value], side: Trade) -> Parsed {
+    let mut out = Parsed::default();
+    if let (Some(name), Some(till)) = (head["name"].as_str(), head["till"].as_u64()) {
+        out.status = format!("{name} (till {till} caps)");
+    }
+    for w in items {
+        let Some(name) = w["name"].as_str() else { continue };
+        let (buys, sells) = (w["buys"].as_bool().unwrap_or(false), w["sells"].as_bool().unwrap_or(false));
+        let (pays, asks, stock) = (count(&w["pays"]), count(&w["asks"]), count(&w["stock"]));
+        let mut row = match side {
+            Trade::Sell if buys => Row { right: format!("{pays}c"), ..Row::default() },
+            Trade::Buy if sells => Row { right: format!("{asks}c  x{stock}"), dim: stock == 0, ..Row::default() },
+            _ => continue,
+        };
+        row.key = Some(name.to_string());
+        row.text = name.to_string();
+        let mut terms = Vec::new();
+        if buys {
+            terms.push(format!("pays {pays}"));
+        }
+        if sells {
+            terms.push(format!("sells for {asks} ({stock} in stock)"));
+        }
+        row.tip = format!("{name}: {}", terms.join(", "));
+        decorate(&mut row, w);
+        if let Some(v) = w["value"].as_u64() {
+            row.item_attributes.push(format!("Value: {v}"));
+        }
+        if let Some(c) = w["category"].as_str() {
+            row.item_attributes.push(format!("Category: {c}"));
+        }
+        out.rows.push(row);
+    }
+    out
+}
+
+/// `/recipes` as a data reply: one row a recipe, its first output's icon, rarity and text.
+pub fn data_recipes(head: &Value, items: &[Value]) -> Parsed {
+    let mut out = Parsed::default();
+    if let Some(name) = head["name"].as_str() {
+        out.status = format!("{name}: {} recipes", items.len());
+    }
+    let stacks = |v: &Value, held: bool| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter_map(|i| {
+            let (n, name) = (count(&i["count"]), i["name"].as_str()?);
+            Some(if held { format!("{n} {name} (have {})", count(&i["have"])) } else { format!("{n} {name}") })
+        }).collect()
+    };
+    for r in items {
+        let (Some(key), Some(name)) = (r["recipe"].as_str(), r["name"].as_str()) else { continue };
+        let can = count(&r["can_make"]);
+        let (right, dim) = if r["locked"].as_bool().unwrap_or(false) {
+            ("Master".to_string(), true)
+        } else if !r["skill_ok"].as_bool().unwrap_or(true) {
+            (format!("Lv {}", count(&r["level"])), true)
+        } else {
+            (format!("x{can}"), can == 0)
+        };
+        let skill = r["skill"].as_str().unwrap_or("");
+        let needs = stacks(&r["inputs"], true);
+        let makes = stacks(&r["outputs"], false);
+        let mut row = Row {
+            key: Some(key.to_string()), text: name.to_string(), right, dim,
+            tip: format!("{} -> {}. {} {}, {} s, {} XP", needs.join(" + "), makes.join(" + "), skill, count(&r["level"]), r["seconds"].as_f64().unwrap_or(0.0), count(&r["xp"])),
+            item_icon: super::item_ui::icon_for_recipe(key),
+            ..Row::default()
+        };
+        if let Some(first) = r["outputs"].get(0) {
+            decorate(&mut row, first);
+        }
+        row.item_attributes = needs.iter().map(|n| format!("Needs: {n}")).collect();
+        out.rows.push(row);
+    }
+    out
+}
+
+/// `/stash` as a data reply.
+pub fn data_stash(head: &Value, items: &[Value]) -> Parsed {
+    let mut out = Parsed::default();
+    if let (Some(label), Some(slots)) = (head["label"].as_str(), head["slots"].as_u64()) {
+        out.status = format!("{label} ({}/{slots} slots)", items.len());
+    }
+    for i in items {
+        let Some(name) = i["name"].as_str() else { continue };
+        let mut row = Row { key: Some(name.to_string()), text: name.to_string(), right: format!("x{}", count(&i["count"])), ..Row::default() };
+        decorate(&mut row, i);
+        out.rows.push(row);
+    }
+    out
 }
 
 /// An open window.
@@ -678,12 +808,24 @@ pub struct Open {
     /// A field being typed into: the button it is for and the words so far.
     pub entry: Option<(usize, String)>,
     browse: Browse,
+    structured: bool,
 }
 
 impl Open {
-    /// Open `id` at time `now`: the window and what it sends first.
+    /// Open `id` at time `now` asking for text answers (the unit tests' way).
+    #[cfg(test)]
     pub fn new(id: MenuId, now: f32) -> (Open, Vec<Effect>) {
-        let mut o = Open { id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new(), entry: None, browse: Browse::default() };
+        Self::start(id, now, false)
+    }
+
+    /// `new`, asking the server's structured data replies (`ch:"data"`) wherever it sends
+    /// them, not parsing its chat text. The game opens every window this way.
+    pub fn structured(id: MenuId, now: f32) -> (Open, Vec<Effect>) {
+        Self::start(id, now, true)
+    }
+
+    fn start(id: MenuId, now: f32, structured: bool) -> (Open, Vec<Effect>) {
+        let mut o = Open { structured, id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new(), entry: None, browse: Browse::default() };
         let mut fx = vec![Effect::Sound(Cue::Open)];
         fx.extend(o.refresh(now));
         (o, fx)
@@ -710,9 +852,11 @@ impl Open {
             self.apply_rows(Parsed { rows: carried_rows(&self.carried), status: String::new() });
             return Vec::new();
         }
-        let data = (self.id == MenuId::Tools).then(|| DataRequest {
+        let data = data_what(self.id, tab.parse, self.structured).map(|what| DataRequest {
             id: NEXT_REPLY.fetch_add(1, Ordering::Relaxed),
+            what,
             pages: None,
+            head: Value::Null,
             items: BTreeMap::new(),
         });
         let effect = match &data {
@@ -843,7 +987,7 @@ impl Open {
     pub fn take_data(&mut self, reply: &Value) {
         let Some(request) = self.waiting.as_mut().filter(|request| !request.stale) else { return };
         let Some(data) = request.data.as_mut() else { return };
-        if reply["rid"].as_u64() != Some(data.id) || reply["what"] != "tools" {
+        if reply["rid"].as_u64() != Some(data.id) || reply["what"] != data.what {
             return;
         }
         let (Some(page), Some(pages), Some(items)) = (
@@ -853,11 +997,25 @@ impl Open {
             return;
         }
         data.pages = Some(pages);
+        data.head = reply["head"].clone();
         data.items.insert(page, items.clone());
         if data.items.len() as u64 != pages {
             return;
         }
-        let rows = std::mem::take(&mut data.items).into_values().flatten().filter_map(|item| {
+        let (what, head) = (data.what, data.head.clone());
+        let all: Vec<Value> = std::mem::take(&mut data.items).into_values().flatten().collect();
+        let parsed = match (what, self.tab_spec().parse) {
+            ("prices", Parse::Prices(side)) => Some(data_prices(&head, &all, side)),
+            ("recipes", _) => Some(data_recipes(&head, &all)),
+            ("stash", _) => Some(data_stash(&head, &all)),
+            _ => None,
+        };
+        if let Some(parsed) = parsed {
+            self.waiting = None;
+            self.apply_rows(parsed);
+            return;
+        }
+        let rows = all.into_iter().filter_map(|item| {
             let form = item["form"].as_str()?;
             let name = item["name"].as_str()?;
             let tier = item["tier"].as_u64()?;
@@ -1415,6 +1573,43 @@ mod tests {
         assert_eq!(open.rows[0].item_icon, None);
         assert_eq!(open.rows[1].item_icon, Some("steel_pickaxe"));
         assert!(open.rows[1].item_attributes.contains(&"Double yield: 60 per 1000".to_string()));
+    }
+
+    #[test]
+    fn recipes_prices_and_stash_read_their_data_replies() {
+        let (mut open, fx) = Open::structured(MenuId::Craft, 0.0);
+        let rid = fx.iter().find_map(|e| match e { Effect::Request(l, r) if l == "/recipes" => Some(*r), _ => None }).unwrap();
+        let recipe = serde_json::json!({
+            "rid": rid, "what": "recipes", "page": 1, "pages": 1,
+            "head": { "station": "smelter", "name": "Smelter" },
+            "items": [{ "recipe": "smelt_iron", "name": "Smelt Iron Ingot", "skill": "smelting", "level": 1, "xp": 4, "seconds": 3.0,
+                "locked": false, "skill_ok": true, "can_make": 2,
+                "inputs": [{ "form": "00031944", "name": "Scrap Metal", "count": 2, "have": 4, "rarity": "common" }],
+                "outputs": [{ "form": "0A000880", "name": "Iron Ingot", "count": 1, "rarity": "uncommon", "desc": "A smelted bar." }] }]
+        });
+        open.take_data(&recipe);
+        assert!(!open.waiting());
+        assert_eq!(open.rows[0].key.as_deref(), Some("smelt_iron"));
+        assert_eq!(open.rows[0].right, "x2");
+        assert_eq!(open.rows[0].rarity, Some(ItemRarity::Uncommon));
+        assert_eq!(open.rows[0].description.as_deref(), Some("A smelted bar."));
+        assert!(open.rows[0].item_attributes[0].contains("have 4"));
+
+        let wares = [serde_json::json!({ "form": "00031944", "name": "Scrap Metal", "value": 8, "buys": true, "sells": false, "pays": 7, "asks": 9, "stock": 0, "rarity": "common", "category": "metal" }),
+            serde_json::json!({ "form": "00015169", "name": "Stimpak", "value": 75, "buys": false, "sells": true, "pays": 50, "asks": 90, "stock": 3, "rarity": "uncommon" })];
+        let head = serde_json::json!({ "name": "Goodsprings General", "till": 120 });
+        let sell = data_prices(&head, &wares, Trade::Sell);
+        assert_eq!(sell.rows.len(), 1);
+        assert_eq!(sell.rows[0].right, "7c");
+        assert_eq!(sell.rows[0].rarity, Some(ItemRarity::Common));
+        assert_eq!(sell.status, "Goodsprings General (till 120 caps)");
+        let buy = data_prices(&head, &wares, Trade::Buy);
+        assert_eq!(buy.rows[0].text, "Stimpak");
+        assert_eq!(buy.rows[0].right, "90c  x3");
+
+        let stash = data_stash(&serde_json::json!({ "label": "Footlocker", "slots": 8 }), &[serde_json::json!({ "form": "00031944", "name": "Scrap Metal", "count": 5, "rarity": "common" })]);
+        assert_eq!(stash.status, "Footlocker (1/8 slots)");
+        assert_eq!(stash.rows[0].right, "x5");
     }
 
     #[test]
