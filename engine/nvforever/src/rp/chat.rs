@@ -239,11 +239,14 @@ fn keys(
     }
 }
 
-/// On a roleplay server: no waiting, and Auto Move stops when a weapon is drawn or the
+/// What a roleplay server turns off: waiting, the inventory without a Pip-Boy, fast travel.
+type SharedRules<'w> = (Option<ResMut<'w, nvf_play::wait::WaitDisabled>>, Option<ResMut<'w, nvf_play::pipboy::NeedsPipBoy>>, Option<ResMut<'w, nvf_play::pipboy::data::travel::FastTravelOff>>);
+
+/// On a roleplay server: no waiting or fast travel, and Auto Move stops when a weapon is drawn or the
 /// player is downed.
 fn shared_time(
     coop: Option<Res<Coop>>,
-    (wait, needs): (Option<ResMut<nvf_play::wait::WaitDisabled>>, Option<ResMut<nvf_play::pipboy::NeedsPipBoy>>),
+    (wait, needs, travel): SharedRules,
     control: Option<ResMut<nvf_play::control::PlayerControl>>,
     downed: Option<Res<nvf_play::coop_downed::DownedScreen>>,
     mut drawn: Local<bool>,
@@ -253,6 +256,10 @@ fn shared_time(
         w.set_if_neq(nvf_play::wait::WaitDisabled(rp));
     }
     // A character finds its Pip-Boy in the world (PRODUCT R20c): no inventory until it does.
+    // The Mojave is walked (or driven by caravan): no fast travel on a roleplay server.
+    if let Some(mut t) = travel {
+        t.set_if_neq(nvf_play::pipboy::data::travel::FastTravelOff(rp));
+    }
     if let Some(mut n) = needs {
         n.set_if_neq(nvf_play::pipboy::NeedsPipBoy(rp));
     }

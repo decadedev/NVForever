@@ -319,6 +319,16 @@ pub fn clock_held(mode: MenuPause, paused: bool, state: PlayState, held_by_cam: 
     }
 }
 
+/// [`picture_held`] in co-op: while another player is in play (`runs`, [`crate::coop_hold`]) a
+/// menu of this player holds nothing; only a loading screen still does.
+pub fn picture_held_in_coop(mode: MenuPause, paused: bool, state: PlayState, runs: bool) -> bool {
+    if runs {
+        state == PlayState::Loading
+    } else {
+        picture_held(mode, paused, state)
+    }
+}
+
 /// Real time spent while the virtual clock stood still, and this frame's share of it.
 #[derive(Resource, Default, Debug)]
 pub struct PlayClock {
@@ -479,13 +489,16 @@ fn freeze_picture(
     state: Res<State<PlayState>>,
     free_cam: Option<Res<crate::free_cam::FreeCam>>,
     photo: Option<Res<crate::photo_mode::PhotoMode>>,
-    shared: Option<Res<SharedWorld>>,
+    (shared, hold): (Option<Res<SharedWorld>>, Res<crate::coop_hold::CoopHold>),
     mut clock: ResMut<Time<Virtual>>,
 ) {
     let held_by_photo = photo.is_some_and(|p| p.holds_world());
-    let held_by_cam = free_cam.is_some_and(|f| f.holds_world()) || held_by_photo;
+    // In co-op the console's free camera cannot stop the shared world either.
+    let held_by_cam = (free_cam.is_some_and(|f| f.holds_world()) && !hold.active) || held_by_photo;
     let shared = shared.is_some_and(|s| s.0);
-    let stop = clock_held(*mode, paused.0, *state.get(), held_by_cam, shared);
+    // A FALLOUT RP or co-op link (`SharedWorld`): only a loading screen stops the clock.
+    // Otherwise co-op's own rule: the world stops only while every player is in a menu.
+    let stop = if shared { clock_held(*mode, paused.0, *state.get(), held_by_cam, shared) } else { picture_held_in_coop(*mode, paused.0, *state.get(), hold.world_runs()) || held_by_cam };
     if clock.is_paused() != stop {
         // In a shared world only a loading screen stops it.
         let why = if shared {
@@ -2011,6 +2024,7 @@ impl Plugin for PausePlugin {
             .init_resource::<crate::tiles::mods::ModsPage>()
             .add_message::<MainMenuRequest>()
             .init_resource::<MenuPause>()
+            .init_resource::<crate::coop_hold::CoopHold>()
             .init_resource::<PlayClock>()
             .init_resource::<crate::graphics_resume::GraphicsResume>()
             .insert_resource(aid)

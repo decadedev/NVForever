@@ -315,6 +315,12 @@ pub struct RefExtra {
     /// S.P.E.C.I.A.L. included.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub av_permanent: BTreeMap<u16, f64>,
+    /// What the script effects of its perk abilities added with ModActorValue, by the
+    /// ability (SPEL) and actor value code: Skilled's script effect adds +5 to each skill
+    /// in ScriptEffectStart and has no ScriptEffectFinish, so the character revision takes
+    /// a removed trait's back (`crate::revision::take_back_trait_mods`, #6142).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub ability_mods: BTreeMap<FormId, BTreeMap<u16, f64>>,
     /// Damage taken per actor value code (DamageActorValue; RestoreActorValue heals it),
     /// S.P.E.C.I.A.L. included. The current value is the permanent value minus this.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
@@ -1813,6 +1819,7 @@ pub struct Game<'a> {
     /// (`crate::ui_hud::defer`); the first UI function call makes them
     /// (`crate::ui_hud::flush`).
     pub ui_hud_pending: Option<Box<crate::ui_hud::Pending>>,
+    pub(crate) ui_hud_item_preview: crate::ui_hud::ItemPreview,
     /// A script called a UI function that reads or changes the tree: the engine writes
     /// the HUD every frame from then on.
     pub ui_used: bool,
@@ -2066,6 +2073,10 @@ pub struct Game<'a> {
     /// in it yet. A speaker's own next line (`Game::continue_own_line`) acts only then;
     /// single player behaves as before it [design: co-op only].
     pub coop_game: bool,
+    /// A co-op game in which another player is still in play: a menu or conversation of this
+    /// player does not stop game time or the GameMode blocks (`Game::time_held`). Set by the
+    /// co-op layer each frame; single player never sets it.
+    pub world_runs_in_menu: bool,
     /// On a co-op host, while a guest's shot on a placed object runs its hit blocks as
     /// the player's ([`Game::hit_object`]): the weapon it was fired with.
     pub(crate) shot_for_player: Option<FormId>,
@@ -2254,6 +2265,12 @@ pub struct Game<'a> {
     pub face_from_base: std::collections::BTreeMap<FormId, FormId>,
     /// Inside [`Game::came_through_start_menu`]: MenuMode blocks for any menu run too.
     pub(crate) start_frames: bool,
+    /// While [`Game::came_through_start_menu_within`] runs: where its frames are, for a
+    /// watchdog thread, and the time each script took (#6102).
+    start_progress: Option<std::sync::Arc<crate::start_frames::StartFramesProgress>>,
+    start_frame: u32,
+    start_depth: u32,
+    start_times: Option<crate::start_frames::ScriptTimes>,
     /// The perks' choice list open for an activation (`crate::activate_choices`). Not
     /// saved.
     pub activate_menu: Option<crate::activate_choices::ActivateMenu>,
@@ -2433,6 +2450,16 @@ pub struct Game<'a> {
     /// Deaths during a script run (KillActor, a script's damage) whose OnDeath blocks wait
     /// for the outermost script to finish, with their killers ([`Game::kill`]).
     deferred_deaths: Vec<(FormId, Option<FormId>)>,
+    /// An NPC or creature leveled list changed during a script run, and the placed actors'
+    /// inventory sources have not been worked out again since
+    /// ([`Game::refresh_actor_inventory_sources`]). The refresh walks every placed actor,
+    /// so it runs once: when the outermost run ends, or before the next command that is
+    /// not a leveled-list function ([`Game::settle_actor_sources`]) [design: a mod that
+    /// edits every list in one loop took 25 s with a walk per edit].
+    pub(crate) actor_sources_stale: bool,
+    /// Tests: how many times every placed actor's inventory source was worked out again.
+    #[cfg(test)]
+    pub(crate) actor_source_walks: u32,
     /// The actors a hit is being applied to, from its effects until it has read their
     /// Health back after its script events ([`Game::health_lowered`]). Not part of the
     /// saved state.
@@ -2470,6 +2497,8 @@ pub struct Game<'a> {
     pub(crate) syncing_effects: bool,
     /// When the abilities' and worn enchantments' conditions are checked next. Not saved.
     pub(crate) condition_check_due: f64,
+    /// Game time of the next idle NPC radiation-stage check. Session-local.
+    pub(crate) idle_rad_stage_check_due: f64,
     /// Image space modifiers on the screen, in the order they were applied
     /// (ApplyImageSpaceModifier). An animatable one ends by itself when its duration has
     /// passed; the others stay until removed. Their time passes with the frames outside
@@ -3284,6 +3313,7 @@ impl<'a> Game<'a> {
             page_menu: None,
             page_time: 0.0,
             ui_hud_pending: None,
+            ui_hud_item_preview: Default::default(),
             ui_used: false,
             ui_taps: Vec::new(),
             ui_gradients: Default::default(),
@@ -3365,6 +3395,7 @@ impl<'a> Game<'a> {
             coop_cells: BTreeSet::new(),
             own_cells: BTreeSet::new(),
             coop_game: false,
+            world_runs_in_menu: false,
             shot_for_player: None,
             coop_effects: None,
             coop_host_locks: [false; 7],
@@ -3422,6 +3453,10 @@ impl<'a> Game<'a> {
             appearance_changes: Vec::new(),
             face_from_base: std::collections::BTreeMap::new(),
             start_frames: false,
+            start_progress: None,
+            start_frame: 0,
+            start_depth: 0,
+            start_times: None,
             activate_menu: None,
             perk_acts: Vec::new(),
             story_guards: Default::default(),
@@ -3472,6 +3507,9 @@ impl<'a> Game<'a> {
             queued_ref_events: Vec::new(),
             action_refs: Default::default(),
             deferred_deaths: Vec::new(),
+            actor_sources_stale: false,
+            #[cfg(test)]
+            actor_source_walks: 0,
             hits_running: Vec::new(),
             door_open_seen: BTreeMap::new(),
             events: Vec::new(),
@@ -3489,6 +3527,7 @@ impl<'a> Game<'a> {
             next_effect: 1,
             syncing_effects: false,
             condition_check_due: 0.0,
+            idle_rad_stage_check_due: 0.0,
             image_modifiers: Vec::new(),
             effect_elapsed: 0.0,
             depth: 0,
@@ -4000,8 +4039,16 @@ impl<'a> Game<'a> {
         self.runs_open += 1;
     }
 
+    /// Script runs open now ([`Game::open_run`]); 0 outside any script.
+    pub(crate) fn runs_open(&self) -> u32 {
+        self.runs_open
+    }
+
     fn close_run(&mut self) {
         self.runs_open = self.runs_open.saturating_sub(1);
+        if self.runs_open == 0 {
+            self.settle_actor_sources();
+        }
     }
 
     /// Tests: the stack the nesting may use before a nested run moves to a thread of its
@@ -4725,7 +4772,7 @@ impl<'a> Game<'a> {
     /// `None`): zero while paused in menus, loading, or `FreezeTime`, otherwise the current
     /// frame step `cfg.frame_seconds` [observed: w4g_03_jip_callback_getsecondspassed].
     pub(crate) fn stateless_udf_seconds(&self) -> f64 {
-        if self.in_menu() || self.loading || self.gaps.jip3.time_frozen {
+        if self.time_held() || self.loading || self.gaps.jip3.time_frozen {
             0.0
         } else {
             self.cfg.frame_seconds
@@ -4738,7 +4785,18 @@ impl<'a> Game<'a> {
     /// own clocks and result scripts continue to read zero.
     pub(crate) fn run_function_with_seconds(&mut self, f: &fnv_script::vm::XVal, on: Option<Value>, args: Vec<fnv_script::vm::XVal>, caller: Option<FormId>, (ctx, seconds): (RunCtx, Option<f64>)) -> Result<fnv_script::vm::XVal, String> {
         let seconds = seconds.or_else(|| Some(self.stateless_udf_seconds()));
-        self.nested(move |g| g.run_function_here(f, on, args, caller, (ctx, seconds)))
+        // A callback, key handler or delayed call the start menu's frames run (#6102).
+        let id = match f {
+            fnv_script::vm::XVal::Ref(id) => Some(FormId(*id)),
+            fnv_script::vm::XVal::Num(x) => Some(FormId(*x as u32)),
+            _ => None,
+        };
+        let began = id.and_then(|id| self.start_script_begins(id));
+        let result = self.nested(move |g| g.run_function_here(f, on, args, caller, (ctx, seconds)));
+        if let Some(id) = id {
+            self.start_script_ends(id, began);
+        }
+        result
     }
 
     fn run_function_here(&mut self, f: &fnv_script::vm::XVal, on: Option<Value>, args: Vec<fnv_script::vm::XVal>, caller: Option<FormId>, (ctx, seconds): (RunCtx, Option<f64>)) -> Result<fnv_script::vm::XVal, String> {
@@ -5278,7 +5336,9 @@ impl<'a> Game<'a> {
             // Group 4 belongs to startup, not every pause page sharing code 1013
             // (script-language.md, Title-start MenuMode group 4).
             return (self.start_frames && want.num() == f64::from(menus::TITLE) && subject.num() == f64::from(menus::START))
-                || menus::answers(want.num() as u16, subject.num() as u16);
+                || menus::answers(want.num() as u16, subject.num() as u16)
+                || (subject.num() == f64::from(menus::MESSAGE)
+                    && self.pipboy_under_message().is_some_and(|code| menus::answers(want.num() as u16, code)));
         }
         match (want.as_form(), subject.as_form()) {
             // A form list as the parameter accepts any of its members [hypothesis, fit
@@ -5636,7 +5696,7 @@ impl<'a> Game<'a> {
         }
         let dt = self.cfg.frame_seconds;
         // A conversation with the player is menu mode too (`Game::in_menu`).
-        let in_menu = self.in_menu();
+        let in_menu = self.time_held();
         // FreezeTime holds game time (`nvse_jip3`).
         if !in_menu && !self.gaps.jip3.time_frozen {
             self.time += dt;
@@ -5720,6 +5780,56 @@ impl<'a> Game<'a> {
         if !in_menu && self.coop_game {
             self.story_guards_tick(dt);
         }
+        // The GameMode pass: the world's scripts. In a co-op game where this player's menu
+        // does not stop the world ([`Game::world_runs_in_menu`]) the menu's own MenuMode pass
+        // runs as well, as it does under a menu in a single-player game.
+        self.run_frame_blocks(in_menu, dt, world_logic, true);
+        if self.world_runs_in_menu && self.in_menu() {
+            self.run_frame_blocks(true, dt, world_logic, false);
+        }
+        // NVForever's VATS is no menu: its `Begin MenuMode 1056` blocks run beside
+        // GameMode while it marks (`menus::VATS`).
+        let held = |g: &Game| !in_menu && g.time_held();
+        if !in_menu && !held(self) && self.side_menu() == Some(menus::VATS) {
+            self.side_blocks(menus::VATS);
+        }
+        // Abilities and worn enchantments follow the loaded actors and what they wear,
+        // menus included (an item equipped in the Pip-Boy).
+        self.sync_loaded_actor_effects();
+        if !in_menu {
+            self.update_effects(dt);
+            self.tick_man_on_fire(dt);
+            self.tick_concussions();
+            self.tick_radiation(dt);
+            self.tick_needs(dt);
+            self.tick_knockouts(dt);
+            self.update_speech(dt);
+            self.apply_rotations(dt);
+            self.companions_sneak();
+        } else {
+            // The companion wheel's reply goes on behind it (`crate::companion_wheel`).
+            self.update_wheel_line(dt);
+        }
+        self.rotations.clear();
+        // The conversation's own lines go on in real time while it pauses the game;
+        // another menu on top of it (a message box) holds it.
+        if self.menu.is_none() {
+            self.update_dialogue(dt);
+        }
+        // The world's own upkeep goes on behind this player's menu when another player is
+        // in play ([`Game::world_runs_in_menu`]), as it does without a menu.
+        if self.menu.is_none() || self.world_runs_in_menu {
+            if world_logic {
+                self.tick_packages();
+            }
+            self.update_image_modifiers(dt);
+        }
+    }
+
+    /// One frame's per-frame script blocks of the running quests, the references in loaded
+    /// cells and the player's carried items: the GameMode blocks, or with `in_menu` the
+    /// MenuMode ones (and the quest delays counted apart, [`Game::tick`]).
+    fn run_frame_blocks(&mut self, in_menu: bool, dt: f64, world_logic: bool, guest_timers: bool) {
         let ev = if in_menu { event::MENU_MODE } else { event::GAME_MODE };
         let subject = self.open_menu_code().map(|m| Value::Num(m as f64));
         let data = self.data;
@@ -5743,7 +5853,7 @@ impl<'a> Game<'a> {
             })
             .collect();
         // A menu opened during this frame's GameMode holds the rest of it.
-        let held = |g: &Game| !in_menu && g.in_menu();
+        let held = |g: &Game| !in_menu && g.time_held();
         for (q, script) in due {
             if held(self) {
                 break;
@@ -5763,7 +5873,7 @@ impl<'a> Game<'a> {
         }
         let mut active = if scripts && world_logic { self.active_refs() } else { Vec::new() };
         // A guest's doctor runs here while it sees to the guest (`crate::coop_services`).
-        let own = if scripts { self.guest_own_refs_due(dt) } else { Vec::new() };
+        let own = if scripts && guest_timers { self.guest_own_refs_due(dt) } else { Vec::new() };
         for r in &own {
             if !active.contains(r) {
                 active.push(*r);
@@ -5804,38 +5914,6 @@ impl<'a> Game<'a> {
                 }
                 self.run_event(key, script, ev, subject, RunCtx { self_ref: None, action_ref: Some(holder), quest: None });
             }
-        }
-        // NVForever's VATS is no menu: its `Begin MenuMode 1056` blocks run beside
-        // GameMode while it marks (`menus::VATS`).
-        if !in_menu && !held(self) && self.side_menu() == Some(menus::VATS) {
-            self.side_blocks(menus::VATS);
-        }
-        // Abilities and worn enchantments follow the loaded actors and what they wear,
-        // menus included (an item equipped in the Pip-Boy).
-        self.sync_loaded_actor_effects();
-        if !in_menu {
-            self.update_effects(dt);
-            self.tick_man_on_fire(dt);
-            self.tick_concussions();
-            self.tick_radiation(dt);
-            self.tick_needs(dt);
-            self.tick_knockouts(dt);
-            self.update_speech(dt);
-            self.apply_rotations(dt);
-            self.companions_sneak();
-        } else {
-            // The companion wheel's reply goes on behind it (`crate::companion_wheel`).
-            self.update_wheel_line(dt);
-        }
-        self.rotations.clear();
-        // The conversation's own lines go on in real time while it pauses the game;
-        // another menu on top of it (a message box) holds it.
-        if self.menu.is_none() {
-            self.update_dialogue(dt);
-            if world_logic {
-                self.tick_packages();
-            }
-            self.update_image_modifiers(dt);
         }
     }
 
@@ -5884,7 +5962,9 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Quest { quest: q }, Some(script));
             }
+            let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Quest { quest: q }, script, event::MENU_MODE, subject, RunCtx { quest: Some(q), ..Default::default() }, !any);
+            self.start_script_ends(script, began);
         }
         for r in self.active_refs() {
             let Some(script) = self.ref_script(r).filter(|s| wants(*s)) else { continue };
@@ -5894,7 +5974,9 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Ref { reference: r }, Some(script));
             }
+            let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Ref { reference: r }, script, event::MENU_MODE, subject, RunCtx { self_ref: Some(r), ..Default::default() }, !any);
+            self.start_script_ends(script, began);
         }
     }
 
@@ -5939,14 +6021,78 @@ impl<'a> Game<'a> {
     /// These frames also admit the title-screen group 4, preserving the existing
     /// 1013/no-argument blocks. Ordinary held pause pages gain no title context.
     pub fn came_through_start_menu(&mut self, frames: u32, dt: f64) {
+        self.came_through_start_menu_within(frames, dt, std::time::Duration::MAX, None);
+    }
+
+    /// [`Game::came_through_start_menu`] that stops after the frame in which `limit` ran
+    /// out, the rest of its frames not run, and counts the time each script took. Those
+    /// frames run inside one engine frame before a save is read, and a mod list's script
+    /// there froze a load with nothing in the log to say which (#6102) [observed: a
+    /// player's 0.9.1 log, 2026-12-06]. `progress` tells a watchdog on another thread which
+    /// script is running ([`crate::start_frames`]). A limit that cuts the frames short can
+    /// leave a mod's MenuMode 1013 timer unfinished (an MCM mod not in MCM's list): the
+    /// caller says so in its warning [design].
+    pub fn came_through_start_menu_within(
+        &mut self,
+        frames: u32,
+        dt: f64,
+        limit: std::time::Duration,
+        progress: Option<std::sync::Arc<crate::start_frames::StartFramesProgress>>,
+    ) -> crate::start_frames::StartFramesReport {
+        let began = std::time::Instant::now();
         let keep = self.cfg.frame_seconds;
         self.cfg.frame_seconds = dt;
         self.start_frames = true;
-        for _ in 0..frames {
+        self.start_progress = progress;
+        self.start_times = Some(crate::start_frames::ScriptTimes::default());
+        let mut ran = 0;
+        for frame in 1..=frames {
+            self.start_frame = frame;
             self.page_tick(menus::START);
+            ran = frame;
+            if frame < frames && began.elapsed() >= limit {
+                break;
+            }
         }
         self.start_frames = false;
         self.cfg.frame_seconds = keep;
+        if let Some(p) = self.start_progress.take() {
+            p.set(None);
+        }
+        self.start_frame = 0;
+        let slowest = self.start_times.take().map(crate::start_frames::ScriptTimes::slowest).unwrap_or_default();
+        crate::start_frames::StartFramesReport { ran, asked: frames, elapsed: began.elapsed(), cut_short: ran < frames, slowest }
+    }
+
+    /// A script is about to run in a start-menu frame (a MenuMode block, a main-loop
+    /// callback, a key handler, a delayed call): the watchdog sees it and its time is
+    /// counted (#6102). Only the outermost run counts: a function it calls is part of
+    /// it. The time it started, none outside those frames or inside another run.
+    fn start_script_begins(&mut self, script: FormId) -> Option<(std::time::Instant, std::sync::Arc<str>)> {
+        if self.start_times.is_none() || self.start_depth > 0 {
+            return None;
+        }
+        self.start_depth += 1;
+        let plugin = self.data.script(script).map(|c| c.unit.plugin.clone()).unwrap_or_default();
+        let label: std::sync::Arc<str> = std::sync::Arc::from(format!("{} ({script}) in {}", self.data.name(script), if plugin.is_empty() { "no plugin" } else { &plugin }));
+        let now = std::time::Instant::now();
+        if let Some(p) = &self.start_progress {
+            p.set(Some(crate::start_frames::Running { frame: self.start_frame, script, label: label.clone(), since: now }));
+        }
+        Some((now, label))
+    }
+
+    /// The run [`Game::start_script_begins`] began returned.
+    fn start_script_ends(&mut self, script: FormId, began: Option<(std::time::Instant, std::sync::Arc<str>)>) {
+        let Some((began, label)) = began else { return };
+        self.start_depth -= 1;
+        let took = began.elapsed();
+        if let Some(p) = &self.start_progress {
+            p.set(None);
+        }
+        if let Some(t) = self.start_times.as_mut() {
+            t.add(script, &label, took);
+        }
     }
 
     /// A trigger is about to run its OnTrigger block for the actors inside it this frame:
@@ -6001,7 +6147,15 @@ impl<'a> Game<'a> {
     /// Whether game time is stopped for scripts (a menu, a conversation with the player,
     /// or a loading screen).
     pub fn paused(&self) -> bool {
-        self.in_menu() || self.loading
+        self.time_held() || self.loading
+    }
+
+    /// Whether an open menu or a conversation holds game time and the GameMode blocks:
+    /// [`Game::in_menu`], except in a co-op game where another player is still in play
+    /// ([`Game::world_runs_in_menu`]): the shared world stops only when every player is in a
+    /// menu.
+    pub fn time_held(&self) -> bool {
+        self.in_menu() && !self.world_runs_in_menu
     }
 
     /// Whether the game is in menu mode: a menu is open ([`Game::menu`]) or a
@@ -6153,9 +6307,9 @@ impl<'a> Game<'a> {
         self.jip_event(event, None, vec![fnv_script::vm::XVal::Num(f64::from(code))]);
     }
 
-    /// `ShowMessage` of a message box: it opens at once when no menu is open, otherwise
-    /// it waits until the open menu and the boxes shown before it are closed
-    /// [hypothesis]. While it is open, game time stops and MenuMode 1001 runs [observed:
+    /// `ShowMessage` of a message box: it opens at once in play or over the Pip-Boy
+    /// [design: message-menu.md §4]. In other menus it waits its turn [hypothesis].
+    /// While it is open, game time stops and MenuMode 1001 runs [observed:
     /// the pack plugins' boxes held GameMode, VCG00's countdown and the world clock,
     /// layer5-captures.md §10.1].
     pub fn show_box(&mut self, message: FormId) {
@@ -6182,9 +6336,21 @@ impl<'a> Game<'a> {
         }
         self.queued.push(entry);
         self.boxes.push(message);
+        self.open_waiting_box();
+    }
+
+    fn open_waiting_box(&mut self) {
+        if self.menu_under.is_none() && self.menu.is_some_and(menus::is_pipboy) {
+            self.menu_under = self.menu.take();
+        }
         if self.menu.is_none() {
             self.open_menu(menus::MESSAGE);
         }
+    }
+
+    /// The Pip-Boy page which remains open beneath the current message.
+    pub fn pipboy_under_message(&self) -> Option<u16> {
+        self.menu_under.filter(|&code| self.menu == Some(menus::MESSAGE) && menus::is_pipboy(code))
     }
 
     /// With [`GameConfig::answer_ok_boxes`], a box a script shows that asks nothing
@@ -6307,7 +6473,10 @@ impl<'a> Game<'a> {
         if !self.tutorial.contains(&message) {
             self.tutorial.push(message);
         }
-        if self.menu != Some(menus::TUTORIAL) {
+        // The message-close callback can run between two boxes, with the Pip-Boy
+        // still covered and no top menu until the next box opens.
+        let covered_by_boxes = self.menu_under.is_some_and(menus::is_pipboy) && !self.boxes.is_empty();
+        if self.menu != Some(menus::TUTORIAL) && !covered_by_boxes {
             self.menu_under = self.menu.take();
             self.open_menu(menus::TUTORIAL);
         }
@@ -6323,6 +6492,9 @@ impl<'a> Game<'a> {
             true
         } else if let Some(m) = self.menu_under.filter(|&m| menus::same_menu(m, code)) {
             self.menu_under = None;
+            if menus::is_pipboy(m) {
+                self.emit(EventKind::MenuClosed { menu: m });
+            }
             self.jip_menu_event("menuclose", m);
             true
         } else {
@@ -6406,10 +6578,16 @@ impl<'a> Game<'a> {
             // ShowBarberMenuEx's filter is that menu's alone (#2018).
             self.other.jg10.barber_filter = None;
         }
+        if m == menus::MESSAGE && self.boxes.is_empty() {
+            self.menu = self.menu_under.take();
+        }
         self.emit(EventKind::MenuClosed { menu: m });
         self.jip_menu_event("menuclose", m);
         if !self.boxes.is_empty() {
-            self.open_menu(menus::MESSAGE);
+            self.open_waiting_box();
+        } else if let Some(&tutorial) = self.tutorial.first().filter(|_| m == menus::MESSAGE) {
+            // A synchronous menu-close handler may already have opened it.
+            self.show_tutorial(tutorial);
         }
         Some(m)
     }
@@ -6419,9 +6597,15 @@ impl<'a> Game<'a> {
     /// MenuMode 0 after ShowTutorialMenu over a menu already open, capture mh1_tutorial,
     /// docs/spec-notes/tutorial-menu.md §4]. Returns the menus closed.
     pub fn close_all_menus(&mut self) -> Vec<u16> {
+        let covered = self.pipboy_under_message();
+        if covered.is_some() {
+            self.tutorial.clear();
+        }
         let mut closed: Vec<u16> = self.close_menu().into_iter().collect();
         if closed == [menus::TUTORIAL] && self.menu.is_some() {
             closed.extend(self.close_menu());
+        } else if let Some(code) = covered.filter(|&code| self.engine_menu_closed(code)) {
+            closed.push(code);
         }
         closed
     }
@@ -6791,6 +6975,12 @@ impl<'a> Game<'a> {
     /// A talking activator a line is said through ([`Speech::through`]) is talking too.
     pub fn is_talking(&self, actor: FormId) -> bool {
         self.speech.iter().any(|s| s.speaker == actor || s.through == Some(actor)) || self.dialogue.as_ref().is_some_and(|c| c.actor == actor && c.line.is_some())
+    }
+
+    /// Whether the player is in a conversation with this actor, also between its lines (while
+    /// the player chooses a reply).
+    pub fn talks_with_player(&self, actor: FormId) -> bool {
+        self.dialogue.as_ref().is_some_and(|c| c.actor == actor)
     }
 
     /// Whether an actor is saying its Goodbye greeting at the player (the player talked
@@ -8329,10 +8519,11 @@ impl<'a> Game<'a> {
 
     /// Dispatch a function by opcode (scripts and conditions share it).
     pub fn call_function(&mut self, ctx: &Ctx, args: &[ArgValue]) -> Value {
-        self.call_function_with_seconds(ctx, args, None)
+        self.dispatch_function(ctx, args, None).unwrap_or(Value::ZERO)
     }
 
-    fn call_function_with_seconds(&mut self, ctx: &Ctx, args: &[ArgValue], seconds: Option<f64>) -> Value {
+    /// Trace each call and return this invocation's own result to its caller.
+    pub(crate) fn dispatch_function(&mut self, ctx: &Ctx, args: &[ArgValue], seconds: Option<f64>) -> Result<Value, String> {
         let data = self.data;
         let name = || data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_else(|| format!("0x{:04X}", ctx.opcode));
         // A console function (a number of ours, no opcode of the game's) by the function's catalogue name.
@@ -8346,11 +8537,11 @@ impl<'a> Game<'a> {
                 let r = elapsed.map_or_else(|| f(self, ctx, &Args(args)), |dt| Ok(Value::Num(dt)));
                 self.call_result(ctx, r, functions::end_unread(outer))
             }
-            Some(Kind::NoOp(_)) => Value::ZERO,
+            Some(Kind::NoOp(_)) => Ok(Value::ZERO),
             Some(Kind::Stub(_)) => {
                 *self.stubbed.entry(ctx.opcode).or_default() += 1;
                 self.stub_note(ctx, args);
-                Value::ZERO
+                Ok(Value::ZERO)
             }
             None => {
                 *self.unhandled.entry(ctx.opcode).or_default() += 1;
@@ -8359,14 +8550,14 @@ impl<'a> Game<'a> {
                     tracing::debug!(opcode = ctx.opcode, name = %n, unit = %ctx.unit, "unhandled script function");
                     self.emit(EventKind::Unhandled { opcode: format!("0x{:04X}", ctx.opcode), name: n, unit: ctx.unit.to_string() });
                 }
-                Value::ZERO
+                Ok(Value::ZERO)
             }
         }
     }
 
     /// A function's result: an error traced as `CallFailed`, the arguments it could not
     /// read in a call that succeeded as `ArgUnread` (`functions::Unread`).
-    fn call_result(&mut self, ctx: &Ctx, r: Result<Value, String>, unread: Vec<functions::Unread>) -> Value {
+    fn call_result(&mut self, ctx: &Ctx, r: Result<Value, String>, unread: Vec<functions::Unread>) -> Result<Value, String> {
         let data = self.data;
         let name = || data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_else(|| format!("0x{:04X}", ctx.opcode));
         match r {
@@ -8385,12 +8576,12 @@ impl<'a> Game<'a> {
                         });
                     }
                 }
-                v
+                Ok(v)
             }
             Err(e) => {
                 let n = name();
-                self.emit(EventKind::CallFailed { opcode: format!("0x{:04X}", ctx.opcode), name: n, unit: ctx.unit.to_string(), error: e });
-                Value::ZERO
+                self.emit(EventKind::CallFailed { opcode: format!("0x{:04X}", ctx.opcode), name: n, unit: ctx.unit.to_string(), error: e.clone() });
+                Err(e)
             }
         }
     }
@@ -9031,9 +9222,15 @@ impl Host for Exec<'_, '_> {
                     let unit = self.unit.key();
                     self.game.emit(EventKind::UndeclaredVariable { owner: key.label(), index, unit });
                 }
-                // A co-op guest's world reads the host's story (`crate::coop::HostStory`).
-                if let (InstKey::Quest { quest }, Locals::Instance(own)) = (key, &self.locals) {
-                    if let Some(v) = self.game.host_story(Some(*own)).and_then(|h| h.vars.get(&(quest, index))) {
+                // A co-op guest's world reads the host's story (`crate::coop::HostStory`):
+                // a quest's variable, or another placed reference's.
+                if let Locals::Instance(own) = &self.locals {
+                    let on = match (key, own) {
+                        (InstKey::Quest { quest }, _) => Some(quest),
+                        (InstKey::Ref { reference }, InstKey::Ref { reference: me }) if reference != *me => Some(reference),
+                        _ => None,
+                    };
+                    if let Some(v) = on.and_then(|on| self.game.host_story(Some(*own))?.vars.get(&(on, index))) {
                         return Ok(*v);
                     }
                 }
@@ -9133,6 +9330,13 @@ impl Host for Exec<'_, '_> {
             },
             None => None,
         };
+        if self.game.actor_sources_stale {
+            let game = &mut *self.game;
+            let lists_only = game.data.table.get(opcode).is_some_and(|f| crate::nvse_leveled::edits_lists_only(&f.name));
+            if !lists_only {
+                game.settle_actor_sources();
+            }
+        }
         let ctx = Ctx {
             // The unit's key, built once for the unit (#1389).
             unit: std::sync::Arc::clone(self.unit.shared_key()),
@@ -9144,7 +9348,7 @@ impl Host for Exec<'_, '_> {
             inst: self.inst_key(),
             in_condition: false,
         };
-        Ok(self.game.call_function_with_seconds(&ctx, args, self.seconds))
+        Ok(self.game.dispatch_function(&ctx, args, self.seconds).unwrap_or(Value::ZERO))
     }
 
     fn no_reference_call(&mut self, name: &str, on: Option<Value>, call: &fnv_script::ir::XCall) {
@@ -9489,6 +9693,9 @@ impl Host for Exec<'_, '_> {
     }
 
     fn ext_call(&mut self, name: &str, on: Option<Value>, args: &[fnv_script::vm::XVal]) -> Option<Result<fnv_script::vm::XVal, String>> {
+        if self.game.actor_sources_stale && !crate::nvse_leveled::edits_lists_only(name) {
+            self.game.settle_actor_sources();
+        }
         // JGLegacyWorldToScreen writes into locals of the calling script named by its
         // first three arguments. The extender chain sees only the game, so this runs
         // here where the running instance is known (#5151).
