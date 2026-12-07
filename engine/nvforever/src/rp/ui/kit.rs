@@ -527,19 +527,19 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
     let list_width = width - 2.0 * PAD - pane;
     if let Some(workspace) = &w.workspace {
         let controls = [
-            (Hit::ClearSearch, "Clear", 74.0, !workspace.query.is_empty()),
-            (Hit::Sort, if workspace.by_name { "Name" } else { "Default" }, 94.0, workspace.by_name),
-            (Hit::Availability, if workspace.available == Some(true) { "Craftable" } else { "All recipes" }, 126.0, workspace.available == Some(true)),
+            (Hit::ClearSearch, "Clear", !workspace.query.is_empty()),
+            (Hit::Sort, if workspace.by_name { "Name" } else { "Default" }, workspace.by_name),
+            (Hit::Availability, if workspace.available == Some(true) { "Craftable" } else { "All recipes" }, workspace.available == Some(true)),
         ];
         let mut right = x + PAD + list_width;
-        if list_width >= 470.0 {
-            for (hit, label, width, active) in controls {
-                if hit == Hit::Availability && workspace.available.is_none() { continue }
-                right -= width;
-                let rect = Rect::new(right, top, width, 35.0);
-                field_piece(&mut l, m, rect, hit, label, active || lit(hit));
-                right -= 6.0;
-            }
+        for (hit, label, active) in controls {
+            if hit == Hit::Availability && workspace.available.is_none() { continue }
+            let control_width = m.width(FaceKind::Small, label) + 16.0;
+            if right - control_width - (x + PAD) < 150.0 { continue }
+            right -= control_width;
+            let rect = Rect::new(right, top, control_width, 35.0);
+            field_piece(&mut l, m, rect, hit, label, active || lit(hit));
+            right -= 6.0;
         }
         let search = Rect::new(x + PAD, top, right - (x + PAD), 35.0);
         let label = if workspace.searching {
@@ -891,6 +891,24 @@ mod tests {
 
     fn centre(r: Rect) -> (f32, f32) {
         (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    }
+
+    #[test]
+    fn workspace_toolbar_fits_the_labels_in_the_active_face() {
+        let m = Mono::default();
+        let mut w = window(12);
+        w.workspace = Some(Workspace {
+            artwork: "profession-work-station", column: "Recipe", value_column: "Craftable",
+            query: String::new(), searching: false, by_name: false, available: Some(false), total: 12,
+        });
+        let laid = layout(&w, &m, SCREEN);
+        for (hit, label) in [
+            (Hit::ClearSearch, "Clear"), (Hit::Sort, "Default"), (Hit::Availability, "All recipes"),
+        ] {
+            let rect = laid.rect_of(hit).unwrap();
+            assert!(rect.w >= m.width(FaceKind::Small, label) + 12.0);
+            assert!(laid.pieces.iter().any(|p| matches!(p, Piece::Text { text, .. } if text == label)));
+        }
     }
 
     #[test]
