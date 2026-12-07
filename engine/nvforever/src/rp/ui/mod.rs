@@ -623,19 +623,19 @@ fn tick(ui: ResMut<RpUi>, real: Res<Time<Real>>, free: Free, mut sounds: Message
 
 /// The game's controls off and the pointer free while a window or the wheel is up (the
 /// chat's line also keeps the keyboard), a few frames longer once they go.
-fn controls(mut ui: ResMut<RpUi>, chat: Option<Res<super::chat::RpChat>>, mini: Option<Res<super::mini::RpMini>>, mut field: ResMut<nvf_play::bindings::TextFieldOpen>, mut overlay: ResMut<nvf_play::bindings::OverlayPointer>) {
+fn controls(mut ui: ResMut<RpUi>, chat: Option<Res<super::chat::RpChat>>, mini: Option<Res<super::mini::RpMini>>, map: Option<Res<super::map::RpMap>>, mut field: ResMut<nvf_play::bindings::TextFieldOpen>, mut overlay: ResMut<nvf_play::bindings::OverlayPointer>) {
     let busy = ui.busy();
     if busy {
         ui.linger = 3;
     } else {
         ui.linger = ui.linger.saturating_sub(1);
     }
-    let keys = busy || ui.linger > 0 || chat.as_deref().is_some_and(|c| c.open) || mini.as_deref().is_some_and(|m| m.busy());
+    let keys = busy || ui.linger > 0 || chat.as_deref().is_some_and(|c| c.open) || mini.as_deref().is_some_and(|m| m.busy()) || map.as_deref().is_some_and(|m| m.open);
     if field.0 != keys {
         field.0 = keys;
     }
     // The wheel reads the mouse's motion; the windows the pointer.
-    let pointer = ui.open.is_some() || ui.wheel.is_some();
+    let pointer = ui.open.is_some() || ui.wheel.is_some() || map.as_deref().is_some_and(|m| m.open);
     if overlay.0 != pointer {
         overlay.0 = pointer;
     }

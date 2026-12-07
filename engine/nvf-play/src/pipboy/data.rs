@@ -66,6 +66,10 @@ pub(crate) mod model;
 pub(crate) mod outline;
 pub(crate) mod read;
 
+/// The worldspace's World Map and its projection, for other maps over the same picture.
+pub use model::WorldMap;
+pub use read::world_map as read_world_map;
+
 /// The name of the place at `loc` with the feet at `feet`, as the DATA tab names it
 /// ([`read::place_name`]: an interior's name, outdoors the map region's): for other
 /// parts that show where a player is (the co-op lobby browser's Location).
@@ -94,7 +98,7 @@ use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use fnv_game::quest_targets::{DoorGraph, Place as QuestPlace};
 use fnv_sim::FormId;
 use marker::{CustomMarker, LineTo, Piece};
-use model::{ObjectiveLine, QuestKey, WorldMap};
+use model::{ObjectiveLine, QuestKey};
 use outline::Outline;
 use travel::{Ask, FastTravelAsk, FastTravelGo, Popup};
 pub(crate) use view::MapView;

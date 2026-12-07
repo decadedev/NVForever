@@ -425,7 +425,7 @@ pub(crate) fn open_menus(
     mut fresh: ResMut<FreshMenu>,
     animated: (Option<ResMut<crate::doors::Doors>>, Option<ResMut<crate::container_anim::ContainerOpening>>),
     (after, tweaks, mut corner): CombatGate,
-    mut live: Option<ResMut<LiveMenu>>,
+    (mut live, needs): (Option<ResMut<LiveMenu>>, Option<Res<crate::pipboy::NeedsPipBoy>>),
 ) {
     let mut script = script.map(|s| s.into_inner());
     let steal = steals.read().last().copied();
@@ -444,6 +444,13 @@ pub(crate) fn open_menus(
         info!("menu: the Pip-Boy stays shut in combat (tweak)");
         if let Some(c) = corner.as_deref_mut() {
             c.push(crate::tweaks::NO_PIPBOY_LINE.into());
+        }
+        inv = false;
+    }
+    if inv && needs.is_some_and(|n| n.0) && !crate::pipboy::carries_pipboy(&sim) {
+        info!("menu: the inventory stays shut, no Pip-Boy carried");
+        if let Some(c) = corner.as_deref_mut() {
+            c.push(crate::pipboy::NO_PIPBOY_LINE.into());
         }
         inv = false;
     }

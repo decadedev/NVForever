@@ -271,6 +271,20 @@ pub fn wears_pipboy(sim: &crate::sim::SimState) -> bool {
     inv.equipped().into_iter().any(|id| sim.forms.item(id).and_then(|i| i.slots).is_some_and(|s| s & PIPBOY_SLOT != 0))
 }
 
+/// Whether the inventory needs a carried Pip-Boy to open: a game mode where the device is
+/// found in the world rather than given (FALLOUT RP sets it; the base game never does).
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeedsPipBoy(pub bool);
+
+/// Whether the player carries a Pip-Boy, worn or not: an item made for the Pip-Boy's body slot.
+pub fn carries_pipboy(sim: &crate::sim::SimState) -> bool {
+    let Some(inv) = sim.world.peek(fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) else { return false };
+    inv.iter().any(|(id, n)| n > 0 && sim.forms.item(id).and_then(|i| i.slots).is_some_and(|s| s & PIPBOY_SLOT != 0))
+}
+
+/// The corner line when the inventory stays shut for want of a Pip-Boy.
+pub const NO_PIPBOY_LINE: &str = "You have no Pip-Boy.";
+
 /// Where the Pip-Boy is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Phase {
@@ -581,6 +595,7 @@ impl Plugin for PipBoyPlugin {
         app.init_resource::<PipBoy>()
             .init_resource::<KeysTaken>()
             .init_resource::<UsePipBoy>()
+            .init_resource::<NeedsPipBoy>()
             .init_resource::<PipBoyAid>()
             .init_resource::<PointerMoved>()
             .init_resource::<frame::Kit>()

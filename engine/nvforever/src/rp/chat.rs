@@ -1,4 +1,4 @@
-//! FALLOUT RP: the chat box. Enter (or `/`, which starts a command) opens a line at the
+//! FALLOUT RP: the chat box. T or Enter (or `/`, which starts a command) opens a line at the
 //! bottom left; Enter sends it to the server, Esc puts it away. The server decides who
 //! hears it (say, whisper, shout, `/me`, `/ooc`; server/PROTOCOL.md) and sends each line
 //! back stamped with the speaker's name. Lines and server notices stay on screen for
@@ -6,7 +6,12 @@
 //!
 //! While the line is open the keyboard is the box's (`nvf_play::bindings::TextFieldOpen`):
 //! no key moves, fires or opens anything, and the world goes on (other players keep moving,
-//! the mouse still looks round).
+//! the mouse still looks round, and Auto Move keeps walking).
+//!
+//! On a roleplay server time is shared, so T, the game's Wait key, opens chat instead and the
+//! Wait and Sleep menus stay shut (`nvf_play::wait::WaitDisabled`). Auto Move (Q) and Always
+//! Run (Caps Lock) are the auto-walk and auto-run toggles; drawing a weapon or being downed
+//! stops Auto Move, as Forward and Back do.
 //!
 //! The box is drawn in the game's own faces and the interface colour, as the RP windows are
 //! (BACKLOG A6; `super::ui::chatbox`, `super::ui::draw`). While an RP window waits for the
@@ -78,7 +83,7 @@ pub struct RpChatPlugin;
 
 impl Plugin for RpChatPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<RpChat>().init_resource::<nvf_play::bindings::TextFieldOpen>().add_systems(Update, (take, keys).chain().in_set(super::ui::RpUiSet::Chat));
+        app.init_resource::<RpChat>().init_resource::<nvf_play::bindings::TextFieldOpen>().add_systems(Update, (take, keys).chain().in_set(super::ui::RpUiSet::Chat)).add_systems(Update, shared_time);
     }
 }
 
@@ -103,11 +108,15 @@ fn shown(k: u8, text: &str) -> String {
     }
 }
 
-fn take(mut chat: ResMut<RpChat>, mut ui: ResMut<super::ui::RpUi>) {
+fn take(mut chat: ResMut<RpChat>, mut ui: ResMut<super::ui::RpUi>, mut map: ResMut<super::map::RpMap>) {
     for item in std::mem::take(&mut chat.inbox) {
         if let Some((k, text)) = rp::decode_text(&item) {
             let reply = (k == kind::CHAT).then(|| serde_json::from_str::<Value>(&text).ok()).flatten();
             if let Some(reply) = &reply {
+                if reply["ch"] == "data" && reply["what"] == "map" {
+                    map.inbox.push(reply.clone());
+                    continue;
+                }
                 if reply["ch"] == "data" {
                     ui.take_data(reply);
                     continue;
@@ -166,7 +175,7 @@ fn keys(
         if !free || coop.as_deref().is_none_or(|c| c.rp_view().id.is_none()) {
             return;
         }
-        let opener = typed.iter().find(|k| matches!(k.key_code, KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Slash)).map(|k| k.key_code).or(wanted.then_some(KeyCode::Enter));
+        let opener = typed.iter().find(|k| matches!(k.key_code, KeyCode::KeyT | KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Slash)).map(|k| k.key_code).or(wanted.then_some(KeyCode::Enter));
         if let Some(k) = opener {
             chat.open = true;
             chat.recall = None;
@@ -227,6 +236,32 @@ fn keys(
     if close || *state.get() != PlayState::Playing {
         chat.open = false;
         info!("rp: chat closed");
+    }
+}
+
+/// On a roleplay server: no waiting, and Auto Move stops when a weapon is drawn or the
+/// player is downed.
+fn shared_time(
+    coop: Option<Res<Coop>>,
+    (wait, needs): (Option<ResMut<nvf_play::wait::WaitDisabled>>, Option<ResMut<nvf_play::pipboy::NeedsPipBoy>>),
+    control: Option<ResMut<nvf_play::control::PlayerControl>>,
+    downed: Option<Res<nvf_play::coop_downed::DownedScreen>>,
+    mut drawn: Local<bool>,
+) {
+    let rp = coop.as_deref().is_some_and(|c| c.rp_view().id.is_some());
+    if let Some(mut w) = wait {
+        w.set_if_neq(nvf_play::wait::WaitDisabled(rp));
+    }
+    // A character finds its Pip-Boy in the world (PRODUCT R20c): no inventory until it does.
+    if let Some(mut n) = needs {
+        n.set_if_neq(nvf_play::pipboy::NeedsPipBoy(rp));
+    }
+    let Some(mut c) = control else { return };
+    let draws = c.weapon_out && !*drawn;
+    *drawn = c.weapon_out;
+    if rp && c.auto_move && (draws || downed.is_some_and(|d| d.0.is_some())) {
+        c.auto_move = false;
+        info!("rp: auto move stopped ({})", if draws { "weapon drawn" } else { "downed" });
     }
 }
 

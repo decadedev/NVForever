@@ -103,6 +103,11 @@ pub fn fade_step(fade: f32, sleeping: bool, dt: f32) -> f32 {
 #[derive(Resource, Default)]
 pub struct WaitMenu(pub Option<Model>);
 
+/// A game mode where time is shared (a multiplayer roleplay server) turns waiting and
+/// sleeping off: no request opens the menu, so no hours pass [design].
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitDisabled(pub bool);
+
 impl WaitMenu {
     pub fn is_open(&self) -> bool {
         self.0.is_some()
@@ -240,6 +245,7 @@ impl Plugin for WaitPlugin {
             Err(_) => Vec::new(),
         };
         app.init_resource::<WaitMenu>()
+            .init_resource::<WaitDisabled>()
             .init_resource::<SleepFade>()
             .add_systems(Update, fade.after(PlaySet::Ui))
             .init_resource::<WaitStats>()
@@ -548,9 +554,15 @@ fn open(
     locks: Option<Res<ControlLocks>>,
     lock_stats: Option<ResMut<LockStats>>,
     (phys, location, actors, mut corner): (Res<crate::phys::PhysState>, Res<crate::Location>, Res<crate::hitvol::HitVolumes>, Option<ResMut<crate::corner_messages::CornerMessages>>),
+    disabled: Res<WaitDisabled>,
 ) {
     // One menu a frame: the last request stands.
     let Some(asked) = requests.read().last().copied() else { return };
+    if disabled.0 {
+        info!("wait menu: stays shut, this game mode shares its time");
+        stats.refused += 1;
+        return;
+    }
     let by_script = asked.sleep.is_some();
     if !by_script && locks.is_some_and(|l| l.pipboy) {
         info!("wait menu: stays shut, a script has disabled the player's controls (Pip-Boy)");

@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod devctl;
+pub mod map;
 pub mod mini;
 pub mod release;
 pub mod sync;
@@ -16,6 +17,6 @@ pub struct RpPlugin;
 
 impl Plugin for RpPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins((devctl::DevCtlPlugin, sync::RpSyncPlugin, chat::RpChatPlugin, world::RpWorldPlugin, mini::RpMiniPlugin, ui::RpUiPlugin));
+        app.add_plugins((devctl::DevCtlPlugin, sync::RpSyncPlugin, chat::RpChatPlugin, world::RpWorldPlugin, mini::RpMiniPlugin, ui::RpUiPlugin, map::RpMapPlugin));
     }
 }
