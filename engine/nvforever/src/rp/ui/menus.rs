@@ -256,7 +256,7 @@ pub fn spec(id: MenuId) -> &'static Spec {
             name: "Characters",
             list: "/chars",
             parse: Parse::Chars,
-            acts: &[act("Play", "/char {key}", false), words("New", "/newchar {text}", "Name (First Last)"), console("Look", "ShowRaceMenu")],
+            acts: &[act("Play", "/char {key}", false), words("Create", "/newchar {text}", "Name (First Last)"), console("Look", "ShowRaceMenu")],
             counted: false,
             empty: "Your characters have not loaded yet.",
         }],
@@ -960,7 +960,12 @@ impl Open {
             self.entry = None;
             return Vec::new();
         };
-        if text.is_empty() || self.waiting() {
+        if text.is_empty() {
+            self.said = Some(("Type a name first.".into(), true, now));
+            return vec![Effect::Sound(Cue::Refused)];
+        }
+        if self.waiting() {
+            self.said = Some(("The server has not answered yet.".into(), true, now));
             return vec![Effect::Sound(Cue::Refused)];
         }
         self.entry = None;
@@ -1325,9 +1330,25 @@ impl Open {
         }
     }
 
+    /// Say why nothing happened, and sound the refusal.
+    fn refuse(&mut self, why: &str, now: f32) -> Vec<Effect> {
+        self.said = Some((why.to_string(), true, now));
+        vec![Effect::Sound(Cue::Refused)]
+    }
+
     fn button(&mut self, b: usize, now: f32) -> Vec<Effect> {
-        // A field opens, and the console runs, even while a list is on its way: only
-        // sending to the server waits.
+        // A control drawn dim does nothing, so the picture and the click always agree. A
+        // list on its way or no selected row are the two reasons a button is dim, and the
+        // status line says which.
+        if self.window(now).buttons.get(b).is_some_and(|button| !button.enabled) {
+            let why = if self.waiting() { "The server has not answered yet." } else { "Select a row first." };
+            return self.refuse(why, now);
+        }
+        // A name in progress belongs to the player: its own button sends it (a second click
+        // on Create makes the character), and another button leaves it for Enter or Esc.
+        if let Some(open_for) = self.entry.as_ref().map(|(open_for, _)| *open_for) {
+            return if open_for == b { self.submit_entry(now) } else { self.refuse("Enter sends the name; Esc puts it away.", now) };
+        }
         match self.tab_spec().acts.get(b).copied() {
             Some(Act { does: Does::Text(_), .. }) => {
                 self.confirm = None;
@@ -1336,9 +1357,6 @@ impl Open {
             }
             Some(a @ Act { does: Does::Console, .. }) => return vec![Effect::Sound(Cue::Picked), Effect::Console(a.command.to_string()), Effect::Close],
             _ => {}
-        }
-        if self.waiting() {
-            return vec![Effect::Sound(Cue::Refused)];
         }
         let acts = self.tab_spec().acts;
         if b == acts.len() {
@@ -1802,7 +1820,7 @@ mod tests {
         answer(&mut o, "1 Ada Lane (3 h) | 2* Bo Mack (0 h) | 2 of 5", 1.5);
         assert_eq!(o.rows[1].right, "Playing");
         assert_eq!(o.list.selected, Some(1), "the selection stays on the same character");
-        // New: a field, typing, Enter.
+        // Create: a field, typing, Enter.
         let fx = o.click(Hit::Button(1), 0, false, 2.0);
         assert_eq!(fx, vec![Effect::Sound(Cue::Focus)]);
         assert!(o.typing());
@@ -1816,6 +1834,7 @@ mod tests {
         assert!(!o.typing());
         // Esc in a field puts it away and keeps the window.
         answer(&mut o, "Cass x Vale is character 3. /char 3 to play them.", 2.6);
+        answer(&mut o, "1 Ada Lane (3 h) | 2* Bo Mack (0 h) | 3 Cass x Vale (0 h) | 3 of 5", 3.0);
         o.click(Hit::Button(1), 0, false, 4.0);
         assert_eq!(o.cancel_entry(), vec![Effect::Sound(Cue::Close)]);
         assert!(!o.typing());
@@ -1833,5 +1852,45 @@ mod tests {
         assert_eq!(o.entry.as_ref().unwrap().1.chars().count(), FIELD_MAX);
         o.entry = Some((1, "   ".into()));
         assert_eq!(o.submit_entry(1.5), vec![Effect::Sound(Cue::Refused)], "nothing typed");
+    }
+
+    #[test]
+    fn a_second_click_on_create_sends_the_name_instead_of_emptying_it() {
+        // The alpha's bug: type a name, click the button, and the field went blank.
+        let (mut o, _) = Open::new(MenuId::Chars, 0.0);
+        answer(&mut o, "1* Ada Lane (3 h) | 1 of 3", 0.1);
+        assert_eq!(o.click(Hit::Button(1), 0, false, 0.2), vec![Effect::Sound(Cue::Focus)]);
+        o.type_text("Cass Vale");
+        assert_eq!(o.entry.as_ref().map(|(b, t)| (*b, t.as_str())), Some((1, "Cass Vale")));
+        let fx = o.click(Hit::Button(1), 0, false, 0.3);
+        assert!(fx.contains(&Effect::Send("/newchar Cass Vale".into())), "the click sends the typed name");
+        assert!(!o.typing(), "the field closes; it is not emptied for another try");
+        // The answer and the refreshed list arrive; then a name in progress is safe from
+        // the window's other buttons.
+        answer(&mut o, "Cass Vale is character 2. /char 2 to play them.", 0.4);
+        answer(&mut o, "1 Ada Lane (3 h) | 2* Cass Vale (0 h) | 2 of 5", 0.5);
+        o.click(Hit::Button(1), 0, false, 0.6);
+        o.type_text("Bo Mack");
+        assert_eq!(o.click(Hit::Button(0), 0, false, 0.7), vec![Effect::Sound(Cue::Refused)]);
+        assert_eq!(o.entry.as_ref().unwrap().1, "Bo Mack");
+        assert!(o.said.as_ref().is_some_and(|(s, warn, _)| *warn && s.contains("Enter")), "the refusal explains itself");
+    }
+
+    #[test]
+    fn a_dim_create_says_why_and_sends_once_the_list_is_in() {
+        let (mut o, _) = Open::new(MenuId::Chars, 0.0);
+        // The character list is still on its way: Create is dim and does nothing, and the
+        // status line says why rather than leaving the player guessing.
+        assert!(!o.window(0.1).buttons[1].enabled, "Create waits for the list");
+        assert_eq!(o.click(Hit::Button(1), 0, false, 0.1), vec![Effect::Sound(Cue::Refused)]);
+        assert!(o.said.as_ref().is_some_and(|(s, warn, _)| *warn && s.contains("server")), "the refusal explains itself");
+        assert!(!o.typing(), "a dim control opens nothing");
+        // Once the list lands, a name is typed and a click sends it.
+        answer(&mut o, "1* Ada Lane (3 h) | 1 of 3", 0.2);
+        assert!(o.window(0.3).buttons[1].enabled, "Create is usable once the list is in");
+        o.click(Hit::Button(1), 0, false, 0.4);
+        o.type_text("Cass");
+        let fx = o.click(Hit::Button(1), 0, false, 0.5);
+        assert!(fx.contains(&Effect::Send("/newchar Cass".into())), "the typed name is sent");
     }
 }
