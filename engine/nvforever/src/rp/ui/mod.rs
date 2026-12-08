@@ -57,6 +57,9 @@ pub const WHEEL_KEY: KeyCode = KeyCode::KeyX;
 pub const TIP_DELAY: f32 = 0.5;
 /// How often the carried tab reads the inventory, seconds.
 const CARRIED_EVERY: f32 = 0.5;
+/// How long a window waits after opening before its player leaving play closes it: the game's
+/// own start menu arrives a moment after play does.
+const SETTLE_SECS: f32 = 1.5;
 
 /// What a slice of the action wheel does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,7 +490,13 @@ fn window_input(ui: ResMut<RpUi>, free: Free, mut io: WindowIo, windows: Query<&
         run(ui, queued, free.coop(), &mut io.sounds);
     }
     let Some(o) = ui.open.as_mut() else { return };
-    if !free.playing() {
+    // Leaving play closes the window, but a loading screen is not leaving play, and the game's
+    // own start menu arrives a moment after play does: the server's creation window opens
+    // while all that happens and must survive it.
+    let loading = free.loading.as_deref().is_some_and(|l| l.active());
+    if free.playing() {
+        o.in_play |= now - o.opened >= SETTLE_SECS;
+    } else if o.in_play && !loading {
         let fx = vec![Effect::Close];
         run(ui, fx, free.coop(), &mut io.sounds);
         return;

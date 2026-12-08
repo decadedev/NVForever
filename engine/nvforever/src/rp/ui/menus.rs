@@ -807,6 +807,12 @@ pub struct Open {
     carried: Vec<(u32, i32, String)>,
     /// A field being typed into: the button it is for and the words so far.
     pub entry: Option<(usize, String)>,
+    /// The player was in play at least once since this window opened: only then does leaving
+    /// play close it (a window opened while the world loads, as creation does, stays).
+    pub in_play: bool,
+    /// When it opened: the game's own start menu arrives a moment after play does, and that
+    /// must not close a window the server only just opened.
+    pub opened: f32,
     browse: Browse,
     structured: bool,
 }
@@ -825,7 +831,7 @@ impl Open {
     }
 
     fn start(id: MenuId, now: f32, structured: bool) -> (Open, Vec<Effect>) {
-        let mut o = Open { structured, id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new(), entry: None, browse: Browse::default() };
+        let mut o = Open { structured, id, tab: 0, rows: Vec::new(), list: ListState::default(), note: String::new(), said: None, quantity: None, hover: None, at: None, waiting: None, confirm: None, carried: Vec::new(), entry: None, in_play: false, opened: now, browse: Browse::default() };
         let mut fx = vec![Effect::Sound(Cue::Open)];
         fx.extend(o.refresh(now));
         (o, fx)
