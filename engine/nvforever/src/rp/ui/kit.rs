@@ -470,9 +470,18 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
     let list_h = row_h * page as f32;
     let foot = if w.buttons.is_empty() && w.quantity.is_none() { 0.0 } else { BUTTONS + PAD };
     let toolbar = if w.workspace.is_some() { 76.0 } else { 0.0 };
-    let height = TITLE + if has_tabs { TABS } else { 0.0 } + PAD + toolbar + list_h + PAD / 2.0 + STATUS + foot + PAD / 2.0;
     let width = if w.workspace.is_some() { 1320.0 } else { WIDTH };
     let width = width.min(screen.0 - 2.0 * PAD).max(200.0);
+    // A long answer (the server's reply to Play, a list's line) wraps instead of being cut
+    // off: the status area grows, by whole lines, to hold it (three at most).
+    let status_lines: Vec<String> = if w.field.is_some() || w.status.is_empty() {
+        Vec::new()
+    } else {
+        wrap(m, FaceKind::Small, &w.status, width - 2.0 * PAD - 6.0)
+    };
+    let shown = status_lines.len().min(3);
+    let status_h = if shown > 1 { (m.line(FaceKind::Small) * shown as f32 + 8.0).max(STATUS) } else { STATUS };
+    let height = TITLE + if has_tabs { TABS } else { 0.0 } + PAD + toolbar + list_h + PAD / 2.0 + status_h + foot + PAD / 2.0;
     let (x, y) = match w.at {
         Some((x, y)) => (x.clamp(0.0, (screen.0 - width).max(0.0)), y.clamp(0.0, (screen.1 - height).max(0.0))),
         None => (((screen.0 - width) / 2.0).max(0.0), ((screen.1 - height) / 2.0).max(0.0)),
@@ -660,10 +669,27 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
         l.pieces.push(Piece::Text { text: typed, x: r.x + 6.0 + hw, top: r.y + (r.h - m.line(FaceKind::Entry)) / 2.0, face: FaceKind::Entry, ink: Ink::Selected });
         l.hits.push((r, Hit::Field));
     } else if !w.status.is_empty() {
-        let s = fit(m, FaceKind::Small, &w.status, width - 2.0 * PAD);
-        l.pieces.push(Piece::Text { text: s, x: x + PAD, top: top + (STATUS - m.line(FaceKind::Small)) / 2.0, face: FaceKind::Small, ink: if w.status_warn { Ink::Warn } else { Ink::Dim } });
+        let face = FaceKind::Small;
+        let line_h = m.line(face);
+        let ink = if w.status_warn { Ink::Warn } else { Ink::Dim };
+        let mut lines = status_lines;
+        if lines.len() > shown {
+            if let Some(last) = lines.get_mut(shown - 1) {
+                *last = fit(m, face, last, width - 2.0 * PAD - 24.0) + " ...";
+            }
+            lines.truncate(shown);
+        }
+        if lines.len() <= 1 {
+            let s = fit(m, face, &w.status, width - 2.0 * PAD);
+            l.pieces.push(Piece::Text { text: s, x: x + PAD, top: top + (STATUS - line_h) / 2.0, face, ink });
+        } else {
+            let base = top + (status_h - line_h * lines.len() as f32) / 2.0;
+            for (i, line) in lines.into_iter().enumerate() {
+                l.pieces.push(Piece::Text { text: line, x: x + PAD, top: base + line_h * i as f32, face, ink });
+            }
+        }
     }
-    top += STATUS;
+    top += status_h;
 
     // The foot: the quantity at the left, the buttons from the right.
     if foot > 0.0 {

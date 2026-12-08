@@ -643,6 +643,8 @@ struct Request {
     /// A list asked for by a tab the player has since left: its answer is still taken (it
     /// is not chat), but it lists nothing and holds nothing up.
     stale: bool,
+    /// A successful answer closes the window (the Characters window, once Play switches).
+    closes: bool,
     sent: f32,
     lines: Vec<String>,
     last: Option<f32>,
@@ -869,7 +871,7 @@ impl Open {
             Some(data) => Effect::Request(tab.list.to_string(), data.id),
             None => Effect::Send(tab.list.to_string()),
         };
-        self.waiting = Some(Request { purpose: Purpose::List, quiet: None, stale: false, sent: now, lines: Vec::new(), last: None, data });
+        self.waiting = Some(Request { purpose: Purpose::List, quiet: None, stale: false, closes: false, sent: now, lines: Vec::new(), last: None, data });
         vec![effect]
     }
 
@@ -975,7 +977,7 @@ impl Open {
             return vec![Effect::Sound(Cue::Refused)];
         }
         self.entry = None;
-        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None, data: None });
+        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, closes: self.id == MenuId::Chars && act.command.starts_with("/char "), sent: now, lines: Vec::new(), last: None, data: None });
         vec![Effect::Sound(Cue::Picked), Effect::Send(act.command.replace("{text}", &text))]
     }
 
@@ -1102,6 +1104,12 @@ impl Open {
                 let warn = refusal(&reply);
                 self.said = Some((reply, warn, now));
                 let mut fx = vec![Effect::Sound(if warn { Cue::Refused } else { Cue::Picked })];
+                if r.closes && !warn {
+                    // The game is already switching character: leave the answer to talk, and
+                    // close, or the player is left in a window with nothing left to click.
+                    fx.push(Effect::Close);
+                    return fx;
+                }
                 fx.extend(self.refresh(now));
                 fx
             }
@@ -1384,7 +1392,9 @@ impl Open {
         }
         self.confirm = None;
         let n = self.quantity.map_or(1, |q| q.value);
-        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, sent: now, lines: Vec::new(), last: None, data: None });
+        // Play switches the character in the game itself: its answer is the window's last word.
+        let closes = self.id == MenuId::Chars && act.command.starts_with("/char ");
+        self.waiting = Some(Request { purpose: Purpose::Action, quiet: act.quiet, stale: false, closes, sent: now, lines: Vec::new(), last: None, data: None });
         vec![Effect::Sound(Cue::Picked), Effect::Send(command(&act, &key, n))]
     }
 
@@ -1822,10 +1832,10 @@ mod tests {
         o.click(Hit::Row(1), 0, false, 0.5);
         let fx = o.click(Hit::Button(0), 0, false, 0.6);
         assert!(fx.contains(&Effect::Send("/char 2".into())));
-        answer(&mut o, "You are now Bo Mack.", 0.7);
-        answer(&mut o, "1 Ada Lane (3 h) | 2* Bo Mack (0 h) | 2 of 5", 1.5);
-        assert_eq!(o.rows[1].right, "Playing");
-        assert_eq!(o.list.selected, Some(1), "the selection stays on the same character");
+        // The game switches character: the window closes on the answer instead of leaving
+        // the player in a list of characters they are no longer picking from.
+        let fx = answer(&mut o, "You are now Bo Mack.", 0.7);
+        assert!(fx.contains(&Effect::Close), "Play closes the Characters window: {fx:?}");
         // Create: a field, typing, Enter.
         let fx = o.click(Hit::Button(1), 0, false, 2.0);
         assert_eq!(fx, vec![Effect::Sound(Cue::Focus)]);
@@ -1847,6 +1857,30 @@ mod tests {
         // Look: the game's own creator, the window closes.
         let fx = o.click(Hit::Button(2), 0, false, 5.0);
         assert_eq!(fx, vec![Effect::Sound(Cue::Picked), Effect::Console("ShowRaceMenu".into()), Effect::Close]);
+    }
+
+    #[test]
+    fn a_refused_play_keeps_the_window_open() {
+        let (mut o, _) = Open::new(MenuId::Chars, 0.0);
+        answer(&mut o, "1* Ada Lane (3 h) | 1 of 3", 0.1);
+        o.click(Hit::Row(0), 0, false, 0.2);
+        o.click(Hit::Button(0), 0, false, 0.3);
+        let fx = answer(&mut o, "No such character.", 0.4);
+        assert!(!fx.contains(&Effect::Close), "a refusal stays on the window's status line");
+    }
+
+    #[test]
+    fn a_long_status_line_wraps_instead_of_being_cut() {
+        let (o, _) = Open::new(MenuId::Chars, 0.0);
+        let mut w = o.window(0.0);
+        w.status = "Rae Vega is character 2. /char 2 to play them.".into();
+        let m = super::super::kit::Mono::default();
+        let laid = super::super::kit::layout(&w, &m, (1600.0, 900.0));
+        let said: String = laid.pieces.iter().filter_map(|p| match p {
+            super::super::kit::Piece::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>().join(" ");
+        assert!(said.contains("play them."), "the whole answer is on screen: {said:?}");
     }
 
     #[test]
