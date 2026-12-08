@@ -38,6 +38,9 @@ pub mod kind {
     pub const ROSTER: u8 = 0x8A;
     /// A profession minigame: server to client a `mini::Start`, client to server a `mini::Done`.
     pub const MINI: u8 = 0x8C;
+    /// A staff order (F10 administration): server to client JSON, run as one of a fixed set
+    /// of actions. Never arbitrary console text: the client runs only its own lines.
+    pub const ORDER: u8 = 0x8B;
     pub const FIRST: u8 = 0x80;
     pub const LAST: u8 = 0x8F;
 }

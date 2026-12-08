@@ -59,10 +59,14 @@ pub enum MenuId {
     Hub,
     /// I: what the player carries, with search and sorting (the game's own inventory too).
     Pack,
+    /// F10: the realm's administration, for the accounts `staff.json` names. The window asks,
+    /// the server decides: every button here is a command whose `admin_command` checks the
+    /// asker's account again, and the state changes come back as serviced orders.
+    Admin,
 }
 
 impl MenuId {
-    pub const ALL: [MenuId; 10] = [MenuId::Tools, MenuId::Certs, MenuId::Stash, MenuId::Contracts, MenuId::Merchant, MenuId::Craft, MenuId::Skills, MenuId::Chars, MenuId::Hub, MenuId::Pack];
+    pub const ALL: [MenuId; 11] = [MenuId::Tools, MenuId::Certs, MenuId::Stash, MenuId::Contracts, MenuId::Merchant, MenuId::Craft, MenuId::Skills, MenuId::Chars, MenuId::Hub, MenuId::Pack, MenuId::Admin];
 
     pub fn title(self) -> &'static str {
         spec(self).title
@@ -81,6 +85,7 @@ impl MenuId {
             MenuId::Chars => "chars",
             MenuId::Hub => "hub",
             MenuId::Pack => "pack",
+            MenuId::Admin => "admin",
         }
     }
 
@@ -93,6 +98,7 @@ impl MenuId {
         match self {
             MenuId::Hub => Some("F2"),
             MenuId::Pack => Some("I"),
+            MenuId::Admin => Some("F10"),
             _ => None,
         }
     }
@@ -306,6 +312,60 @@ pub fn spec(id: MenuId) -> &'static Spec {
             empty: "You carry nothing.",
         }],
     };
+    // F10: the staff's own page. The list of who is on, their places, the item registry
+    // (grant anything the realm knows), travel, and the realm's existing pages. A button is
+    // a command like any other: `admin_command` decides, so this window has no authority of
+    // its own and a player without the account gets `You are not staff of this realm.`
+    const ADMIN: Spec = Spec {
+        title: "Administration",
+        tabs: &[
+            Tab {
+                name: "Players",
+                list: "/admin players",
+                parse: Parse::Items,
+                acts: &[act("Go to", "/admin tp {key}", false), act("Bring", "/admin tphere {key}", false)],
+                counted: false,
+                empty: "No one else is on this server.",
+            },
+            Tab {
+                name: "Self",
+                list: "/admin self",
+                parse: Parse::Items,
+                acts: &[
+                    free("Heal", "/admin heal"),
+                    free("God mode", "/admin god"),
+                    free("Noclip", "/admin noclip"),
+                    free("Invisible", "/admin invis"),
+                ],
+                counted: false,
+                empty: "Where you stand comes back when the server answers.",
+            },
+            Tab {
+                name: "Items",
+                list: "/admin registry",
+                parse: Parse::Items,
+                acts: &[act("Give", "/admin give {key} 1", false), act("Give 5", "/admin give {key} 5", false)],
+                counted: true,
+                empty: "The realm's item registry is empty.",
+            },
+            Tab {
+                name: "Travel",
+                list: "/admin log",
+                parse: Parse::Items,
+                acts: &[words("To a place (x y z)", "/admin tpcoord {text}", "x y z"), words("To a player", "/admin tp {text}", "Player name")],
+                counted: false,
+                empty: "No administrative action yet.",
+            },
+            Tab {
+                name: "Realm",
+                list: "",
+                parse: Parse::Items,
+                acts: &[free("My businesses", "/property"), free("My faction", "/faction"), free("Government", "/gov")],
+                counted: false,
+                empty: "The realm's pages answer in the chat box.",
+            },
+        ],
+    };
     match id {
         MenuId::Tools => &TOOLS,
         MenuId::Certs => &CERTS,
@@ -317,6 +377,7 @@ pub fn spec(id: MenuId) -> &'static Spec {
         MenuId::Chars => &CHARS,
         MenuId::Hub => &HUB,
         MenuId::Pack => &PACK,
+        MenuId::Admin => &ADMIN,
     }
 }
 
@@ -1205,6 +1266,7 @@ impl Open {
             MenuId::Skills => ("profession-certification", "Profession", "Level"),
             MenuId::Hub => ("profession-certification", "Entry", "Detail"),
             MenuId::Pack => ("profession-supply-counter", "Item", "Amount"),
+            MenuId::Admin => ("terminal", "Entry", "Value"),
             MenuId::Craft => ("profession-work-station", "Recipe", "Craftable"),
             MenuId::Contracts => ("profession-job-board", "Order", "Terms"),
             MenuId::Merchant => ("profession-supply-counter", "Item", "Quote"),

@@ -196,6 +196,32 @@ fn sync(
                     }
                 }
             }
+            // A staff order (F10 administration) from the server. The client runs only the
+            // lines this table names: nothing the server sends is ever run as console text.
+            Some(kind::ORDER) => {
+                let Some((_, text)) = rp::decode_text(&item) else { continue };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                let num = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| format!("{x:.2}"));
+                let mut lines: Vec<String> = Vec::new();
+                match v.get("a").and_then(|a| a.as_str()).unwrap_or("") {
+                    "heal" => lines.push("player.restoreav health 9999".into()),
+                    "god" => lines.push("tgm".into()),
+                    "noclip" => lines.push("tcl".into()),
+                    "invis" => lines.push(format!("player.setalpha {}", if v.get("on").and_then(|o| o.as_bool()).unwrap_or(true) { "0" } else { "1" })),
+                    "tp" => {
+                        if let (Some(x), Some(y), Some(z)) = (num("x"), num("y"), num("z")) {
+                            lines.extend([format!("player.setpos x {x}"), format!("player.setpos y {y}"), format!("player.setpos z {z}")]);
+                        }
+                    }
+                    other => warn!("rp: order {other:?} is not one this build knows"),
+                }
+                for line in lines {
+                    info!("rp: order {line}");
+                    if let Some(st) = script.as_deref_mut() {
+                        st.console.push(ConsoleCall { line, selected: None, active_quest: None });
+                    }
+                }
+            }
             Some(kind::PLACE | kind::OBJ | kind::PROGRESS) => world.inbox.push(item),
             Some(kind::MINI) => mini.inbox.push(item),
             Some(kind::SPOT) => {
