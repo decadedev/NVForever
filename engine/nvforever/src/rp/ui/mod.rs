@@ -346,6 +346,17 @@ fn wheel_input(ui: ResMut<RpUi>, free: Free, mut io: WheelIo, windows: Query<&Wi
     let k = windows.single().map_or(1.0, |w| 960.0 / w.height().max(1.0)) / nvf_play::interface::unit_scale();
     let chat_open = io.chat.as_deref().is_some_and(|c| c.open);
     let can_work = io.target.as_deref().and_then(|t| t.0.as_ref()).is_some_and(|t| matches!(t.action, Action::Work { .. }));
+    // F2 and I: the roleplay hub and the inventory, straight from play. No other window,
+    // the wheel or the chat line up, and the pointer still belongs to the game.
+    if ui.open.is_none() && ui.wheel.is_none() && free.playing() && free.linked() && !chat_open {
+        for (key, id) in [(KeyCode::F2, MenuId::Hub), (KeyCode::KeyI, MenuId::Pack)] {
+            if io.keys.just_pressed(key) {
+                let fx = ui.open_menu(id);
+                run(ui, fx, free.coop(), &mut io.sounds);
+                return;
+            }
+        }
+    }
     // An action asked for from outside.
     let mut act = ui.queued_action.take();
     // E on a service object (`super::world`): its window.
@@ -525,6 +536,9 @@ fn window_input(ui: ResMut<RpUi>, free: Free, mut io: WindowIo, windows: Query<&
                 }
             }
         }
+    } else if (o.id == MenuId::Hub && k.just_pressed(KeyCode::F2)) || (o.id == MenuId::Pack && k.just_pressed(KeyCode::KeyI)) {
+        // The key that opened it closes it again.
+        fx.extend([Effect::Sound(Cue::Close), Effect::Close]);
     } else if k.just_pressed(KeyCode::Escape) {
         fx.extend([Effect::Sound(Cue::Close), Effect::Close]);
     } else if k.just_pressed(KeyCode::ArrowDown) {

@@ -811,7 +811,7 @@ impl Event {
     fn kept_when_full(&self) -> bool {
         matches!(
             self,
-            Event::Reliable { .. } | Event::Welcomed(_) | Event::Refused | Event::Joined { .. } | Event::Left(_) | Event::Back(_) | Event::RelReset { .. } | Event::HostLost | Event::HostGone | Event::Kicked { .. } | Event::Away(_)
+            Event::Reliable { .. } | Event::Welcomed(_) | Event::Refused | Event::Joined { .. } | Event::Left(_) | Event::Back(_) | Event::Lost(_) | Event::RelReset { .. } | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } | Event::Away(_)
         )
     }
 

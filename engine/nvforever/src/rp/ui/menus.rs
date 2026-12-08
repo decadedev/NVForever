@@ -55,10 +55,14 @@ pub enum MenuId {
     Skills,
     /// The account's characters: play one, make one, change the look.
     Chars,
+    /// F2: the roleplay hub, a way into each of the player's own pages.
+    Hub,
+    /// I: what the player carries, with search and sorting (the game's own inventory too).
+    Pack,
 }
 
 impl MenuId {
-    pub const ALL: [MenuId; 8] = [MenuId::Tools, MenuId::Certs, MenuId::Stash, MenuId::Contracts, MenuId::Merchant, MenuId::Craft, MenuId::Skills, MenuId::Chars];
+    pub const ALL: [MenuId; 10] = [MenuId::Tools, MenuId::Certs, MenuId::Stash, MenuId::Contracts, MenuId::Merchant, MenuId::Craft, MenuId::Skills, MenuId::Chars, MenuId::Hub, MenuId::Pack];
 
     pub fn title(self) -> &'static str {
         spec(self).title
@@ -75,11 +79,22 @@ impl MenuId {
             MenuId::Craft => "craft",
             MenuId::Skills => "skills",
             MenuId::Chars => "chars",
+            MenuId::Hub => "hub",
+            MenuId::Pack => "pack",
         }
     }
 
     pub fn from_key(k: &str) -> Option<MenuId> {
         MenuId::ALL.into_iter().find(|m| m.key() == k)
+    }
+
+    /// The key that opens it in play (F2 for the hub, I for the inventory).
+    pub fn hotkey(self) -> Option<&'static str> {
+        match self {
+            MenuId::Hub => Some("F2"),
+            MenuId::Pack => Some("I"),
+            _ => None,
+        }
     }
 }
 
@@ -261,6 +276,36 @@ pub fn spec(id: MenuId) -> &'static Spec {
             empty: "Your characters have not loaded yet.",
         }],
     };
+    // F2: the roleplay hub. Only the pages the server already answers: professions and
+    // their experience, certifications, the job board, the player's own contracts, the
+    // stash, and the account's characters. A page without a backend (employment, factions,
+    // achievements, services, settings) is left out rather than shown empty.
+    const HUB: Spec = Spec {
+        title: "Roleplay Hub",
+        tabs: &[
+            Tab { name: "Professions", list: "/skills", parse: Parse::Skills, acts: &[], counted: false, empty: "No profession trained yet: work a node or a station to begin." },
+            Tab { name: "Certifications", list: "/certs", parse: Parse::Items, acts: &[act("Take", "/certs take {key}", false)], counted: false, empty: "No certifications held." },
+            Tab { name: "Jobs", list: "/jobs", parse: Parse::Board(BoardPart::Jobs), acts: &[act("Work", "/job {key}", false)], counted: false, empty: "No jobs here: find a job board." },
+            Tab { name: "Contracts", list: "/contracts", parse: Parse::Mine, acts: &[act("Cancel", "/contract cancel {key}", true)], counted: false, empty: "You have no contracts." },
+            Tab { name: "Stash", list: "/stash", parse: Parse::Stash, acts: &[act("Take", "/stash take {key} {n}", false), act("Take all", "/stash take {key} all", false)], counted: true, empty: "Nothing stored in the footlocker within reach." },
+            Tab { name: "Characters", list: "/chars", parse: Parse::Chars, acts: &[act("Play", "/char {key}", false), words("Create", "/newchar {text}", "Name (First Last)")], counted: false, empty: "Your characters have not loaded yet." },
+        ],
+    };
+    // I: what the player carries. The rows are the game's own stacks (the server's
+    // inventory is what the game holds), with the bundled artwork, rarity and the authored
+    // description; Equip dresses the character through the game's console, as the join
+    // does, and the server's state stays the one that saves it.
+    const PACK: Spec = Spec {
+        title: "Inventory",
+        tabs: &[Tab {
+            name: "Carried",
+            list: "",
+            parse: Parse::Carried,
+            acts: &[Act { label: "Equip", command: "player.equipitem {key} 1", needs_row: true, warn: false, does: Does::Console, quiet: None }],
+            counted: false,
+            empty: "You carry nothing.",
+        }],
+    };
     match id {
         MenuId::Tools => &TOOLS,
         MenuId::Certs => &CERTS,
@@ -270,6 +315,8 @@ pub fn spec(id: MenuId) -> &'static Spec {
         MenuId::Craft => &CRAFT,
         MenuId::Skills => &SKILLS,
         MenuId::Chars => &CHARS,
+        MenuId::Hub => &HUB,
+        MenuId::Pack => &PACK,
     }
 }
 
@@ -1152,6 +1199,8 @@ impl Open {
     fn browse_labels(&self) -> Option<(&'static str, &'static str, &'static str)> {
         Some(match self.id {
             MenuId::Skills => ("profession-certification", "Profession", "Level"),
+            MenuId::Hub => ("profession-certification", "Entry", "Detail"),
+            MenuId::Pack => ("profession-supply-counter", "Item", "Amount"),
             MenuId::Craft => ("profession-work-station", "Recipe", "Craftable"),
             MenuId::Contracts => ("profession-job-board", "Order", "Terms"),
             MenuId::Merchant => ("profession-supply-counter", "Item", "Quote"),
@@ -1369,7 +1418,20 @@ impl Open {
                 self.entry = Some((b, String::new()));
                 return vec![Effect::Sound(Cue::Focus)];
             }
-            Some(a @ Act { does: Does::Console, .. }) => return vec![Effect::Sound(Cue::Picked), Effect::Console(a.command.to_string()), Effect::Close],
+            Some(a @ Act { does: Does::Console, .. }) => {
+                // A console line that names the selected row (`player.equipitem {key}`) works
+                // in place and keeps the window; one that does not (the game's own face menu)
+                // closes it.
+                let key = self.selected_row().and_then(|r| r.key.clone()).unwrap_or_default();
+                let mut fx = vec![Effect::Sound(Cue::Picked), Effect::Console(command(&a, &key, 1))];
+                if a.needs_row {
+                    self.note = format!("{} {key}.", a.label);
+                    fx.extend(self.refresh(now));
+                } else {
+                    fx.push(Effect::Close);
+                }
+                return fx;
+            }
             _ => {}
         }
         let acts = self.tab_spec().acts;

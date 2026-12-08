@@ -136,7 +136,9 @@ mod tests {
     fn a_plugin_that_is_not_loaded_keeps_the_content_index() {
         let f = RpForms::of(&order(&MASTERS));
         assert!(f.is_content_index());
-        assert!(!f.resolved || true);
+        // Not loaded: the fallback is the identity, which is right only at index 0A — the
+        // load order `setup: warning` sends the player to fix.
+        assert_eq!(f.local(0x0A00_0D00), 0x0A00_0D00);
         // The name is matched without case, as the game's own list is.
         let mut names = order(&MASTERS);
         names.push("falloutrp.ESP".into());
