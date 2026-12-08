@@ -4,6 +4,7 @@
 
 pub mod chat;
 pub mod devctl;
+pub mod forms;
 pub mod map;
 pub mod mini;
 pub mod release;

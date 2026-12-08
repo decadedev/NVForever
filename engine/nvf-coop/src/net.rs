@@ -803,6 +803,18 @@ pub enum Event {
 }
 
 impl Event {
+    /// Whether the event must be kept when the game's queue is full: the stream's own
+    /// control (a Welcome, a join, a reset, a goodbye). A guest that loses one of those
+    /// cannot go on, and it is a handful of events, not a snapshot's thousands; a state or
+    /// a look is replaced by the next one anyway, and a reliable item is never dropped
+    /// (the stream would wait for it).
+    fn kept_when_full(&self) -> bool {
+        matches!(
+            self,
+            Event::Reliable { .. } | Event::Welcomed(_) | Event::Refused | Event::Joined { .. } | Event::Left(_) | Event::Back(_) | Event::RelReset { .. } | Event::HostLost | Event::HostGone | Event::Kicked { .. } | Event::Away(_)
+        )
+    }
+
     /// The player an event is about, if one (the world's are about none: a player's
     /// waiting state is replaced past them, [`Session::push_event`]).
     fn about(&self) -> Option<u8> {
@@ -1781,8 +1793,10 @@ impl Session {
                 return;
             }
         }
-        // A reliable item is never dropped: frames are not taken while the events are full.
-        if self.events.len() >= EVENTS_MAX && !matches!(e, Event::Reliable { .. }) {
+        // A reliable item is never dropped (frames are not taken while the events are
+        // full), nor is the stream's own control: a Welcome dropped behind a snapshot
+        // leaves the guest saying Hello for ever.
+        if self.events.len() >= EVENTS_MAX && !e.kept_when_full() {
             self.events_dropped += 1;
             return;
         }
@@ -1823,14 +1837,23 @@ impl Session {
                 // (it keeps its slot: one address never holds two).
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
+                    // The same guest's Hello again within the welcome window: its Welcome
+                    // was lost, or it has not heard it yet. The stream is left as it is,
+                    // whatever it carries. Starting it again here threw away the snapshot
+                    // the guest was still taking and queued it all a second time, and a
+                    // guest whose Welcome was dropped (its queue full of that snapshot)
+                    // said Hello again for ever: the two ends resent the world at each
+                    // other until the server was doing nothing else [observed: two
+                    // native clients on one QA server, 2026-12-08]. A guest that really
+                    // started again comes with a new token, or after this window.
                     if p.token == token
                         && p.addr == Some(from)
                         && p.name == name
                         && p.welcomed
                             .is_some_and(|w| now.saturating_duration_since(w) < WELCOME_AGAIN)
-                        && p.rel.untouched()
                     {
                         p.last_heard = now;
+                        p.welcomed = Some(now);
                         let id = p.id;
                         self.sock_send(
                             &Msg::Welcome {
@@ -3581,8 +3604,9 @@ mod tests {
     }
 
     /// A guest whose Welcome is slow says Hello again: the host welcomes it again and keeps
-    /// its reliable stream, so its snapshot does not go twice. Once anything went on the
-    /// stream, a Hello starts it again as ever.
+    /// its reliable stream, so its snapshot does not go twice — even after items went on it,
+    /// since the host's own snapshot is what the guest's queue was full of when its Welcome
+    /// was dropped. Only a Hello after the welcome window is a guest started again.
     #[test]
     fn a_hello_again_during_a_slow_join_keeps_the_stream() {
         let (hub, mut host, a, mut clock) = host_with_raw_guest();
@@ -3605,14 +3629,34 @@ mod tests {
         assert!(!host.take_events().contains(&Event::RelReset { id: 1 }));
         assert_eq!(host.peers[0].epoch, epoch);
         assert_eq!(host.peers[0].rel.pending(), 1);
-        // The guest acknowledges the item: the stream is in use, and a Hello now is the
-        // guest started again.
+        // The guest acknowledges the item (its snapshot is on its way) and says Hello
+        // again: still the same stream, so the snapshot is not sent a second time.
         host.peers[0].rel.acked(1);
+        raw.send_to(&hello, addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().contains(&Event::RelReset { id: 1 }));
+        assert_eq!(host.peers[0].epoch, epoch);
+        // After the welcome window a Hello is the guest started again.
+        clock += WELCOME_AGAIN;
         raw.send_to(&hello, addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
         assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
         assert_ne!(host.peers[0].epoch, epoch);
+    }
+
+    /// A full queue drops states and looks (the next one replaces them) but never the
+    /// stream's control: a Welcome dropped behind a snapshot leaves the guest saying Hello
+    /// for ever, and each Hello used to restart the stream.
+    #[test]
+    fn a_full_queue_keeps_the_streams_control() {
+        assert!(Event::Welcomed(1).kept_when_full());
+        assert!(Event::RelReset { id: 1 }.kept_when_full());
+        assert!(Event::Reliable { id: 1, item: vec![0] }.kept_when_full());
+        assert!(Event::Joined { id: 1, name: "A".into() }.kept_when_full());
+        assert!(!Event::State { id: 1, state: PlayerState::at(Place::Exterior(1), [0.0; 3], 0.0) }.kept_when_full());
+        assert!(!Event::Look { id: 1, look: vec![0] }.kept_when_full());
     }
 
     /// A guest's hits heard before its Hello again are not taken again after it.

@@ -666,6 +666,18 @@ pub fn turn_on(home: &EngineHome, name: &str) -> Result<bool, InstallError> {
     Ok(true)
 }
 
+/// Turns the realm's own plugin on when it is there, so a player who installed the client
+/// never has to know about the list: [`PluginList::add_new`] gives every mod plugin its
+/// line turned off (the player chooses), but the content the server names cannot be read
+/// without this one. `present` is [`PluginSync::present`]. `Ok(false)` when the plugin is
+/// not installed (nothing to load) or its line was already on.
+pub fn ensure_active(home: &EngineHome, present: &[String], name: &str) -> Result<bool, InstallError> {
+    if !present.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+        return Ok(false);
+    }
+    turn_on(home, name)
+}
+
 /// Reads the home's plugin list (made when there is none), gives the plugins new in
 /// `Data` or the home's mods folder their lines, writes it back when that changed it, and
 /// returns what to load.

@@ -334,8 +334,11 @@ fn show(w: &mut RpWorld, sim: &mut SimState, st: &mut ScriptState) {
 }
 
 /// Place each object not yet placed whose worldspace or interior the player is in.
-fn place(mut w: ResMut<RpWorld>, loc: Option<Res<Location>>, mut sim: Option<ResMut<SimState>>, mut script: Option<ResMut<ScriptState>>, loading: Option<Res<nvf_play::loading::Loading>>) {
+fn place(mut w: ResMut<RpWorld>, loc: Option<Res<Location>>, mut sim: Option<ResMut<SimState>>, mut script: Option<ResMut<ScriptState>>, loading: Option<Res<nvf_play::loading::Loading>>, forms: Option<Res<super::forms::RpForms>>) {
     let (Some(loc), Some(sim), Some(st)) = (loc.as_deref(), sim.as_deref_mut(), script.as_deref_mut()) else { return };
+    // The server names an object's base at the content's load index; this run may have the
+    // realm plugin at another (`super::forms`).
+    let forms = forms.as_deref().copied().unwrap_or_default();
     if st.rt.is_none() || loading.as_deref().is_some_and(|l| l.active()) || w.objs.is_empty() {
         return;
     }
@@ -372,10 +375,11 @@ fn place(mut w: ResMut<RpWorld>, loc: Option<Res<Location>>, mut sim: Option<Res
             Some(i) => Some(FormId(i)),
             None => player_cell.map(|c| sim.world.placed.exterior_cell_at(c, o.pos).unwrap_or(c)),
         };
-        match sim.world.place(FormId(o.base), cell, o.pos, o.rot, 1) {
+        let base = forms.local(o.base);
+        match sim.world.place(FormId(base), cell, o.pos, o.rot, 1) {
             Ok(id) => {
                 if let Some(rt) = st.rt.as_mut() {
-                    rt.game.emit(fnv_game::trace::EventKind::Placed { reference: id, base: FormId(o.base), cell, pos: o.pos });
+                    rt.game.emit(fnv_game::trace::EventKind::Placed { reference: id, base: FormId(base), cell, pos: o.pos });
                 }
                 info!("rp: placed object {} ({}) as {id} at ({:.0}, {:.0}, {:.0})", o.key, o.name, o.pos[0], o.pos[1], o.pos[2]);
                 w.placed.insert(o.key, id.0);

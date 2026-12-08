@@ -276,7 +276,26 @@ pub fn plugin_list(game: &GameInstall) -> Result<Vec<String>, String> {
     if s.written {
         eprintln!("setup: plugin list written: {}", file.display());
     }
-    let off: Vec<&String> = s.added.iter().filter(|a| !s.load.contains(a)).collect();
+    // The realm's own plugin: the server's content names its records by load-order FormID
+    // (`crate::rp::forms`), so the game must load it. The list gives every mod plugin its
+    // line turned off, the player's choice; this one is the realm's, so it is turned on here
+    // — a player who ran the installer, or whose launcher repaired it, never has to know.
+    let content = crate::rp::forms::CONTENT_PLUGIN;
+    let mut load = s.load;
+    if s.present.iter().any(|p| p.eq_ignore_ascii_case(content)) {
+        if !load.iter().any(|p| p.eq_ignore_ascii_case(content)) {
+            match fnv_install::plugins::ensure_active(&home, &s.present, content) {
+                Ok(_) => {
+                    eprintln!("setup: {content} turned on: the realm's own records (ores, timber, components, tools)");
+                    load.push(content.to_string());
+                }
+                Err(e) => eprintln!("setup: {content} is there but could not be turned on ({e}): the realm's own items will not resolve"),
+            }
+        }
+    } else {
+        eprintln!("setup: warning: {content} is not installed: the realm's own items (ores, timber, components, tools) will not resolve. Run Install-FalloutRP.cmd from the FALLOUT RP client folder.");
+    }
+    let off: Vec<&String> = s.added.iter().filter(|a| !load.contains(a)).collect();
     if !off.is_empty() {
         eprintln!(
             "setup: plugins found in Data and left off (turn them on with a * in {}): {}",
@@ -293,8 +312,8 @@ pub fn plugin_list(game: &GameInstall) -> Result<Vec<String>, String> {
     if !s.from_mods.is_empty() {
         eprintln!("setup: plugins from {}: {}", home.mods().display(), s.from_mods.join(", "));
     }
-    eprintln!("setup: plugins: {}", s.load.join(", "));
-    Ok(s.load)
+    eprintln!("setup: plugins: {}", load.join(", "));
+    Ok(load)
 }
 
 /// Optional user SDL controller mapping file in NVForever's home directory

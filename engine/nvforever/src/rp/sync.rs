@@ -102,7 +102,11 @@ pub struct RpSyncPlugin;
 
 impl Plugin for RpSyncPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<RpSync>().add_systems(Update, sync.in_set(nvf_play::PlaySet::Sync));
+        app.init_resource::<RpSync>()
+            .init_resource::<super::forms::RpForms>()
+            // The realm plugin's load index is read once the game's load order is open,
+            // before any of the server's forms are used.
+            .add_systems(Update, (super::forms::resolve_forms, sync).chain().in_set(nvf_play::PlaySet::Sync));
     }
 }
 
@@ -144,8 +148,11 @@ fn sync(
     loading: Option<Res<nvf_play::loading::Loading>>,
     (mut chat, mut world, mut mini): (ResMut<super::chat::RpChat>, ResMut<super::world::RpWorld>, ResMut<super::mini::RpMini>),
     mut ui: Option<ResMut<super::ui::RpUi>>,
+    forms: Option<Res<super::forms::RpForms>>,
 ) {
     let Some(mut coop) = coop else { return };
+    // The realm plugin's real load index: the server names its records at the content's.
+    let forms = forms.as_deref().copied().unwrap_or_default();
     for (_, item) in rp_view::inbox_take() {
         match item.first().copied() {
             Some(kind::INV_SET) => {
@@ -248,7 +255,7 @@ fn sync(
         travel.write(TravelRequest(t));
         return;
     }
-    if let Some((serial, want)) = s.want.take() {
+    if let Some((serial, server_want)) = s.want.take() {
         if serial == 0 {
             // A new character: the server has no inventory yet and takes this one.
             info!("rp: the server asks for this character's inventory");
@@ -262,9 +269,10 @@ fn sync(
             return;
         }
         let Some(have) = native(sim) else {
-            s.want = Some((serial, want));
+            s.want = Some((serial, server_want));
             return;
         };
+        let want: Stacks = server_want.iter().map(|&(f, n)| (forms.local(f), n)).collect();
         let changes = rp::diff(&have, &want);
         run_changes(st, &changes);
         info!("rp: applying the server's inventory {serial}: {} changes", changes.len());
@@ -287,9 +295,10 @@ fn sync(
         return;
     }
     // The character's clothes and weapon, once its inventory is in.
-    if let Some(forms) = s.dress.take() {
-        info!("rp: putting back on {} worn and held form(s)", forms.len());
-        for f in forms {
+    if let Some(dress) = s.dress.take() {
+        info!("rp: putting back on {} worn and held form(s)", dress.len());
+        for f in dress {
+            let f = forms.local(f);
             st.console.push(ConsoleCall { line: format!("player.equipitem {f:08X} 1"), selected: None, active_quest: None });
         }
         return;
@@ -319,7 +328,8 @@ fn sync(
     }
     s.report_serial = s.report_serial.wrapping_add(1);
     let serial = s.report_serial;
-    let parts = rp::encode_inventory(kind::INV_REPORT, serial, &have);
+    let named: Stacks = have.iter().map(|&(f, n)| (forms.content(f), n)).collect();
+    let parts = rp::encode_inventory(kind::INV_REPORT, serial, &named);
     if parts.into_iter().all(|p| coop.rp_send(p)) {
         info!("rp: reported the inventory to the server ({} stacks)", have.len());
         s.reported = Some(have);
