@@ -121,6 +121,8 @@ pub enum Ink {
     Highlight,
     /// A bar's or a scroll bar's empty part.
     Track,
+    /// Hairline rules and unfilled marks.
+    Trace,
     /// A bar's full part.
     Fill,
     /// A light shade behind words over the world (the chat's lines with the box closed).
@@ -214,6 +216,9 @@ pub struct Row {
     pub description: Option<String>,
     /// Source-backed attributes, never inferred from tier or value.
     pub item_attributes: Vec<String>,
+    /// One letter for a row with no bundled artwork, drawn in a framed badge so an item
+    /// always has a mark in the list.
+    pub badge: Option<char>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,7 +538,10 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
     top += PAD;
 
     let pane = if w.workspace.is_some() && width >= 920.0 { (width * 0.35).min(440.0) } else { 0.0 };
-    let list_width = width - 2.0 * PAD - pane;
+    // A gap and a rule between the list and the inspector, so the list's own figures never
+    // touch the panel.
+    let gutter = if pane > 0.0 { 22.0 } else { 0.0 };
+    let list_width = width - 2.0 * PAD - pane - gutter;
     if let Some(workspace) = &w.workspace {
         let controls = [
             (Hit::ClearSearch, "Clear", !workspace.query.is_empty()),
@@ -562,10 +570,12 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
         l.pieces.push(Piece::Text { text: workspace.column.into(), x: search.x + 4.0, top: top + 44.0, face: FaceKind::Small, ink: Ink::Text });
         let label = format!("{}    {}/{}", workspace.value_column, w.rows.len(), workspace.total);
         let label_w = m.width(FaceKind::Small, &label);
-        l.pieces.push(Piece::Text { text: label, x: x + PAD + list_width - label_w - 4.0, top: top + 44.0, face: FaceKind::Small, ink: Ink::Text });
+        l.pieces.push(Piece::Text { text: label, x: x + PAD + list_width - label_w - 8.0, top: top + 44.0, face: FaceKind::Small, ink: Ink::Text });
         top += toolbar;
         if pane > 0.0 {
-            let inspector = Rect::new(x + PAD + list_width + 12.0, top - toolbar, pane - 12.0, list_h + toolbar);
+            let rule = Rect::new(x + PAD + list_width + 10.0, top - toolbar, LINE, list_h + toolbar);
+            l.pieces.push(Piece::Fill { rect: rule, ink: Ink::Trace });
+            let inspector = Rect::new(rule.right() + gutter - 12.0, top - toolbar, pane - gutter + 4.0, list_h + toolbar);
             detail_pane(&mut l, m, inspector, workspace, w.list.selected.and_then(|i| w.rows.get(i)));
         }
     }
@@ -600,10 +610,18 @@ pub fn layout(w: &Window, m: &dyn Measure, screen: (f32, f32)) -> Laid {
         } else if hovered {
             l.pieces.push(Piece::Frame { rect: r, ink: Ink::Highlight, line: LINE });
         }
-        let icon_w = if row.item_icon.is_some() { 42.0 } else { 0.0 };
+        let icon_w = if row.item_icon.is_some() || row.badge.is_some() { 42.0 } else { 0.0 };
         if let Some(key) = row.item_icon {
             let side = (r.h - 8.0).min(38.0);
             l.pieces.push(Piece::Image { key: key.to_string(), rect: Rect::new(r.x + 4.0, r.y + (r.h - side) / 2.0, side, side) });
+        } else if let Some(letter) = row.badge {
+            // No bundled art for this form: its own mark, in the kit's language.
+            let side = (r.h - 10.0).min(32.0);
+            let box_ = Rect::new(r.x + 5.0, r.y + (r.h - side) / 2.0, side, side);
+            l.pieces.push(Piece::Frame { rect: box_, ink: if selected { Ink::Selected } else { Ink::Trace }, line: LINE / 2.0 });
+            let letter = letter.to_ascii_uppercase().to_string();
+            let lw = m.width(FaceKind::Small, &letter);
+            l.pieces.push(Piece::Text { text: letter, x: box_.x + (box_.w - lw) / 2.0, top: box_.y + (box_.h - m.line(FaceKind::Small)) / 2.0, face: FaceKind::Small, ink: if selected { Ink::Selected } else { Ink::Dim } });
         }
         let right_w = if row.right.is_empty() { 0.0 } else { m.width(FaceKind::Small, &row.right) + 8.0 };
         let text_top = r.y + ROW_PAD / 2.0;

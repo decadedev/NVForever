@@ -59,6 +59,7 @@ pub fn colour(ink: Ink) -> Color {
         Ink::Frame => amber(200.0),
         Ink::Highlight => amber(255.0).with_alpha(40.0 / 255.0),
         Ink::Track => amber(255.0).with_alpha(0.18),
+        Ink::Trace => amber(255.0).with_alpha(0.34),
         Ink::Fill => amber(255.0).with_alpha(0.85),
     }
 }
@@ -137,7 +138,9 @@ pub(crate) fn draw(
             pieces.extend(laid.pieces.iter().cloned());
             if let (Some(h), Some(p)) = (super::resting(ui), ui.pointer) {
                 if let Hit::Row(i) = h {
-                    if let Some(row) = w.rows.get(i).filter(|row| row.item_icon.is_some()) {
+                    if let Some(row) = w.rows.get(i).filter(|row| {
+                        row.item_icon.is_some() || row.rarity.is_some() || row.description.is_some() || !row.item_attributes.is_empty()
+                    }) {
                         pieces.extend(kit::item_tooltip(&m, row, p, screen).1);
                     } else if let Some(tip) = kit::tip_for(&w, &laid, &m, h)
                         .filter(|_| w.workspace.is_none() || laid.frame.w < 920.0) {

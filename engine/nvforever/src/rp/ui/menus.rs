@@ -622,11 +622,15 @@ fn held(carried: &[(u32, i32, String)], name: &str) -> Option<u32> {
 pub fn carried_rows(stacks: &[(u32, i32, String)]) -> Vec<Row> {
     let mut rows: Vec<Row> = stacks.iter().filter(|(_, n, _)| *n > 0).map(|(f, n, name)| {
         let form = format!("{f:08X}");
-        Row {
-            item_icon: super::item_ui::icon_for_form(&form),
-            text: if name.is_empty() { form.clone() } else { name.clone() },
-            key: Some(form), right: format!("x{n}"), ..Row::default()
-        }
+        let text = if name.is_empty() { form.clone() } else { name.clone() };
+        let icon = super::item_ui::icon_for_form(&form);
+        // Every item has a mark: its bundled artwork where the manifest has it, else the
+        // first letter of its name in a framed badge.
+        let badge = match icon {
+            Some(_) => None,
+            None => text.chars().find(|c| c.is_ascii_alphanumeric()),
+        };
+        Row { item_icon: icon, badge, text, key: Some(form), right: format!("x{n}"), ..Row::default() }
     }).collect();
     rows.sort_by(|a, b| a.text.to_lowercase().cmp(&b.text.to_lowercase()));
     rows
@@ -1205,6 +1209,7 @@ impl Open {
             MenuId::Contracts => ("profession-job-board", "Order", "Terms"),
             MenuId::Merchant => ("profession-supply-counter", "Item", "Quote"),
             MenuId::Stash => ("profession-supply-counter", "Item", "Count"),
+            MenuId::Chars => ("profession-certification", "Character", "Time"),
             _ => return None,
         })
     }
